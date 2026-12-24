@@ -161,6 +161,7 @@ let config = BridgeConfig::new()
 |-----------|---------|-------------|
 | `log_changes` | true | Log peer join/leave events |
 | `auto_promote` | true | Auto-classify new peers as eager/lazy |
+| `quic_port` | None | UDP port of every node's QUIC transport, for the address resolver |
 | `static_seeds` | [] | Seed addresses for Lazarus recovery |
 | `lazarus_enabled` | false | Enable automatic seed recovery |
 | `lazarus_interval` | 30s | Interval for probing dead seeds |
@@ -185,8 +186,9 @@ Save known peers to disk for recovery after restart:
 let config = BridgeConfig::new()
     .with_persistence_path(PathBuf::from("peers.txt"));
 
-// On shutdown, peers are saved automatically
-// On startup, peers are loaded and used for bootstrapping
+// `MemberlistStack::shutdown()` saves the known peers.
+// On startup, `MemberlistStack::load_bootstrap_addresses(&config)` returns them
+// together with the static seeds, ready for `join()`.
 ```
 
 ## SyncConfig

@@ -211,7 +211,7 @@ pub use integration::{
     encode_plumtree_envelope, encode_plumtree_envelope_into,
     encode_plumtree_envelope_with_compression, encode_plumtree_message, envelope_encoded_len,
     is_plumtree_message, BroadcastEnvelope, IdCodec, MessagePage, PlumtreeDiscovery,
-    PlumtreeEventHandler, DEFAULT_MAX_DECOMPRESSED_ENVELOPE,
+    PlumtreeEventHandler, DEFAULT_MAX_DECOMPRESSED_ENVELOPE, ENVELOPE_OVERHEAD,
 };
 
 // Re-export memberlist-specific integration types (requires memberlist feature)

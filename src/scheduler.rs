@@ -157,9 +157,10 @@ impl IHaveQueue {
         self.len() == 0
     }
 
-    /// Stop accepting new items.
+    /// Stop accepting new items, and wake whoever waits for them.
     pub fn stop(&self) {
         self.accepting.store(false, Ordering::Release);
+        self.notify.notify(usize::MAX);
     }
 
     /// Resume accepting new items.
@@ -329,6 +330,29 @@ pub struct FailedGraft<I> {
     pub total_retries: u32,
 }
 
+/// Peers to retry with, per message. Enough to outlast the retries of any
+/// sensible configuration.
+const MAX_ALTERNATIVE_PEERS: usize = 16;
+
+impl<I: PartialEq> GraftEntry<I> {
+    /// Note that `peer` announced this message as well, and ask it next.
+    ///
+    /// The initial alternatives are only guesses, while this peer is known to
+    /// have the message.
+    fn add_announcer(&mut self, peer: I) {
+        if peer == self.from {
+            return;
+        }
+        self.alternative_peers.retain(|p| *p != peer);
+        if self.alternative_peers.len() >= MAX_ALTERNATIVE_PEERS {
+            return;
+        }
+        // Where `get_expired_with_failures` looks for the next retry.
+        let next = self.retry_count.saturating_sub(1) as usize % (self.alternative_peers.len() + 1);
+        self.alternative_peers.insert(next, peer);
+    }
+}
+
 impl<I: Clone + Send + Sync + 'static> GraftTimer<I> {
     /// Create a new Graft timer with default backoff settings.
     pub fn new(timeout: Duration) -> Self {
@@ -414,19 +438,24 @@ impl<I: Clone + Send + Sync + 'static> GraftTimer<I> {
     /// entry expires (the Plumtree missed-message timer). If the message
     /// arrives first, [`GraftTimer::message_received`] cancels the entry and no
     /// Graft is ever sent.
+    ///
+    /// If the message is already expected, `from` becomes the next peer to ask
+    /// and `alternatives` is ignored.
     pub fn expect_message_with_alternatives(
         &self,
         message_id: MessageId,
         from: I,
         alternatives: Vec<I>,
         round: u32,
-    ) {
+    ) where
+        I: PartialEq,
+    {
         let now = std::time::Instant::now();
         let next_retry = now + self.base_timeout;
         let mut inner = self.inner.lock();
 
-        // Only insert if not already present
-        if inner.entries.contains_key(&message_id) {
+        if let Some(entry) = inner.entries.get_mut(&message_id) {
+            entry.add_announcer(from);
             return;
         }
 
@@ -504,7 +533,8 @@ impl<I: Clone + Send + Sync + 'static> GraftTimer<I> {
     ///
     /// Returns:
     /// - `Vec<ExpiredGraft<I>>`: Entries that need retry
-    /// - `Vec<FailedGraft<I>>`: Entries that exceeded max retries (zombie peer detection)
+    /// - `Vec<FailedGraft<I>>`: Entries whose last retry also went unanswered
+    ///   (zombie peer detection)
     pub fn get_expired_with_failures(&self) -> (Vec<ExpiredGraft<I>>, Vec<FailedGraft<I>>) {
         let now = std::time::Instant::now();
         let mut inner = self.inner.lock();
@@ -541,6 +571,19 @@ impl<I: Clone + Send + Sync + 'static> GraftTimer<I> {
                     continue;
                 }
 
+                // `retry_count` counts the Grafts sent so far: the first one
+                // plus `max_retries` retries. Fail only once the last of them
+                // has had its time to be answered.
+                if entry.retry_count > self.max_retries {
+                    failed.push(FailedGraft {
+                        message_id,
+                        original_peer: entry.from.clone(),
+                        total_retries: entry.retry_count,
+                    });
+                    to_remove.push(message_id);
+                    continue;
+                }
+
                 // Determine which peer to try.
                 //
                 // `retry_count` is 0 for the first Graft, which goes to the
@@ -563,27 +606,12 @@ impl<I: Clone + Send + Sync + 'static> GraftTimer<I> {
 
                 entry.retry_count += 1;
 
-                // `retry_count` now counts Grafts actually sent (it starts at 0
-                // and the first send happens here), so `>` gives exactly
-                // `max_retries` attempts before declaring failure.
-                if entry.retry_count > self.max_retries {
-                    // Max retries exceeded, record failure for zombie detection
-                    failed.push(FailedGraft {
-                        message_id,
-                        original_peer: entry.from.clone(),
-                        total_retries: entry.retry_count,
-                    });
-
-                    // Mark for removal
-                    to_remove.push(message_id);
-                } else {
-                    // Schedule next retry with backoff
-                    let backoff = self.calculate_backoff(entry.retry_count);
-                    let new_timeout = now + backoff;
-                    entry.next_retry = new_timeout;
-                    // Mark for rescheduling
-                    to_reschedule.push((message_id, new_timeout));
-                }
+                // Schedule the next retry, or the failure, with backoff
+                let backoff = self.calculate_backoff(entry.retry_count);
+                let new_timeout = now + backoff;
+                entry.next_retry = new_timeout;
+                // Mark for rescheduling
+                to_reschedule.push((message_id, new_timeout));
             }
         }
 
@@ -596,6 +624,16 @@ impl<I: Clone + Send + Sync + 'static> GraftTimer<I> {
         }
 
         (expired, failed)
+    }
+
+    /// Take back an attempt whose Graft could not be sent.
+    ///
+    /// The same peer is asked again when the entry expires next, and nobody is
+    /// blamed for leaving a request unanswered that was never made.
+    pub(crate) fn graft_not_sent(&self, message_id: &MessageId) {
+        if let Some(entry) = self.inner.lock().entries.get_mut(message_id) {
+            entry.retry_count = entry.retry_count.saturating_sub(1);
+        }
     }
 
     /// Clear all pending entries.
@@ -757,8 +795,62 @@ mod tests {
         let expired = wait_for_expiry(1, Duration::from_secs(1));
         assert_eq!(expired[0].retry_count, 3, "Third retry (more backoff)");
 
-        // After max retries, entry should be removed
+        // The last Graft still gets its time to be answered.
+        assert_eq!(timer.pending_count(), 1);
+
+        // Unanswered, the entry fails without another Graft and is removed.
+        let mut failed = Vec::new();
+        wait_for(
+            || {
+                let (expired, newly_failed) = timer.get_expired_with_failures();
+                assert!(expired.is_empty());
+                failed.extend(newly_failed);
+                !failed.is_empty()
+            },
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+        )
+        .expect("the entry fails after the last retry times out");
+        assert_eq!(failed[0].original_peer, 1u64);
         assert_eq!(timer.pending_count(), 0);
+    }
+
+    #[test]
+    fn test_answer_to_the_last_graft_is_not_a_failure() {
+        let timer: GraftTimer<u64> =
+            GraftTimer::with_backoff(Duration::from_millis(10), Duration::from_millis(10), 0);
+        let id = MessageId::new();
+        timer.expect_message_with_alternatives(id, 1, vec![], 0);
+
+        std::thread::sleep(Duration::from_millis(20));
+        let (expired, failed) = timer.get_expired_with_failures();
+        assert_eq!(expired.len(), 1);
+        assert!(failed.is_empty(), "the Graft has only just been sent");
+
+        assert!(timer.message_received(&id), "counts as a successful graft");
+        std::thread::sleep(Duration::from_millis(20));
+        let (expired, failed) = timer.get_expired_with_failures();
+        assert!(expired.is_empty() && failed.is_empty());
+    }
+
+    #[test]
+    fn test_announcer_during_retries_is_asked_next() {
+        let timer: GraftTimer<u64> =
+            GraftTimer::with_backoff(Duration::from_millis(5), Duration::from_millis(5), 9);
+        let id = MessageId::new();
+        let next = || {
+            std::thread::sleep(Duration::from_millis(10));
+            timer.get_expired()[0].peer
+        };
+
+        timer.expect_message_with_alternatives(id, 1, vec![10, 11], 0);
+        assert_eq!(next(), 1);
+        assert_eq!(next(), 10);
+        timer.expect_message_with_alternatives(id, 2, vec![], 0);
+        assert_eq!(next(), 2);
+        // The peer already asked first is not queued a second time.
+        timer.expect_message_with_alternatives(id, 1, vec![], 0);
+        assert_ne!(next(), 1);
     }
 
     #[test]

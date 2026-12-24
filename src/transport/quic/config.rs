@@ -684,7 +684,12 @@ pub struct ZeroRttConfig {
     /// Default: false (safe default - no replay risk).
     pub enabled: bool,
 
-    /// Maximum size of early data.
+    /// Whether the server accepts early data: `0` refuses it, any other value
+    /// allows it.
+    ///
+    /// QUIC has no byte limit for early data at the TLS level (RFC 9001,
+    /// section 4.6.1). The amount is bounded by the stream and connection flow
+    /// control windows, not by this value.
     ///
     /// Default: 16KB.
     pub max_early_data: u32,

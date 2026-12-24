@@ -101,7 +101,18 @@ pub struct BridgeConfig {
     /// Whether to log topology changes.
     pub log_changes: bool,
     /// Whether to automatically promote new peers to eager based on fanout settings.
+    ///
+    /// When false, new peers start as lazy and become eager only as the protocol
+    /// needs them (Graft, or topology repair).
     pub auto_promote: bool,
+    /// UDP port on which every node's QUIC transport listens.
+    ///
+    /// Memberlist only knows its own address for a peer. The net transport binds
+    /// that port for TCP and UDP, so QUIC has to listen on another one. When set,
+    /// the address resolver gets the peer's IP with this port; when `None`
+    /// (the default), it gets memberlist's address unchanged, which is only
+    /// right if QUIC really listens there.
+    pub quic_port: Option<u16>,
     /// Static seed addresses for the cluster.
     ///
     /// These seeds will be periodically probed by the Lazarus task to ensure
@@ -118,8 +129,10 @@ pub struct BridgeConfig {
     pub lazarus_interval: Duration,
     /// Path to persist known peers for recovery after restart.
     ///
-    /// If set, the bridge will save known peer addresses to this file
-    /// on shutdown and load them on startup.
+    /// If set, `MemberlistStack::shutdown` saves the addresses of the members it
+    /// knows to this file. Pass this configuration to
+    /// `MemberlistStack::load_bootstrap_addresses` on startup to get them back
+    /// for `join`.
     pub persistence_path: Option<PathBuf>,
 }
 
@@ -128,6 +141,7 @@ impl Default for BridgeConfig {
         Self {
             log_changes: true,
             auto_promote: true,
+            quic_port: None,
             static_seeds: Vec::new(),
             lazarus_enabled: false,
             lazarus_interval: Duration::from_secs(30),
@@ -151,6 +165,15 @@ impl BridgeConfig {
     /// Enable or disable automatic promotion of new peers.
     pub fn with_auto_promote(mut self, auto: bool) -> Self {
         self.auto_promote = auto;
+        self
+    }
+
+    /// Set the UDP port on which every node's QUIC transport listens.
+    ///
+    /// Needed to use an address resolver together with memberlist's net
+    /// transport; see [`BridgeConfig::quic_port`].
+    pub fn with_quic_port(mut self, port: u16) -> Self {
+        self.quic_port = Some(port);
         self
     }
 
@@ -195,9 +218,9 @@ impl BridgeConfig {
 
     /// Set the path for persisting known peers.
     ///
-    /// When set, the bridge will save known peer addresses to this file
-    /// on shutdown and load them on startup, providing additional bootstrap
-    /// options beyond static seeds.
+    /// Known peer addresses are saved to this file on shutdown, providing
+    /// additional bootstrap options beyond static seeds; see
+    /// [`BridgeConfig::persistence_path`].
     pub fn with_persistence_path(mut self, path: PathBuf) -> Self {
         self.persistence_path = Some(path);
         self
@@ -350,7 +373,20 @@ where
     /// This is normally not needed when using the bridge as an EventDelegate,
     /// as peers are added automatically on join events.
     pub fn add_peer(&self, peer: I) {
-        self.pm.add_peer(peer);
+        if self.config.auto_promote {
+            self.pm.add_peer(peer);
+        } else {
+            self.pm.add_peer_lazy(peer);
+        }
+    }
+
+    /// The address to reach a peer's QUIC transport at, given its memberlist one.
+    #[cfg(all(feature = "quic", feature = "memberlist"))]
+    pub(crate) fn quic_addr(&self, memberlist_addr: SocketAddr) -> SocketAddr {
+        match self.config.quic_port {
+            Some(port) => SocketAddr::new(memberlist_addr.ip(), port),
+            None => memberlist_addr,
+        }
     }
 
     /// Manually remove a peer from the topology.
@@ -885,16 +921,15 @@ pub mod persistence {
     /// Atomically update the peer persistence file.
     ///
     /// Writes to a temp file first, then renames to avoid corruption.
-    /// On Windows, `fs::rename` fails if the target already exists,
-    /// so we remove it first.
+    /// `fs::rename` replaces an existing target on every platform. The target
+    /// must not be removed before, or a crash in between loses both versions.
     pub fn save_peers_atomic(path: &Path, peers: &[SocketAddr]) -> Result<(), PersistenceError> {
-        let temp_path = path.with_extension("tmp");
-        save_peers(&temp_path, peers)?;
-        // On Windows, rename fails if target exists; remove it first
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
-        fs::rename(&temp_path, path)?;
+        // Appended, so that it differs from `path` whatever its extension.
+        let mut temp_path = path.as_os_str().to_owned();
+        temp_path.push(".tmp");
+        let temp_path = Path::new(&temp_path);
+        save_peers(temp_path, peers)?;
+        fs::rename(temp_path, path)?;
         Ok(())
     }
 }
@@ -1002,6 +1037,55 @@ mod tests {
 
         assert!(!config.log_changes);
         assert!(!config.auto_promote);
+    }
+
+    #[test]
+    fn test_auto_promote_decides_where_new_peers_start() {
+        for (auto_promote, eager) in [(true, 1), (false, 0)] {
+            let pm = Arc::new(PlumtreeDiscovery::new(
+                1u64,
+                PlumtreeConfig::default(),
+                NoopDelegate,
+            ));
+            let bridge = PlumtreeBridge::with_config(
+                pm,
+                BridgeConfig::new().with_auto_promote(auto_promote),
+            );
+            bridge.add_peer(2);
+            let stats = bridge.peer_stats();
+            assert_eq!((stats.eager_count, stats.total()), (eager, 1));
+        }
+    }
+
+    #[cfg(all(feature = "quic", feature = "memberlist"))]
+    #[test]
+    fn test_quic_port_replaces_the_memberlist_port() {
+        let pm = Arc::new(PlumtreeDiscovery::new(
+            1u64,
+            PlumtreeConfig::default(),
+            NoopDelegate,
+        ));
+        let addr: SocketAddr = "10.0.0.7:7946".parse().unwrap();
+
+        let bridge = PlumtreeBridge::new(pm.clone());
+        assert_eq!(bridge.quic_addr(addr), addr);
+
+        let bridge = PlumtreeBridge::with_config(pm, BridgeConfig::new().with_quic_port(9000));
+        assert_eq!(bridge.quic_addr(addr), "10.0.0.7:9000".parse().unwrap());
+    }
+
+    /// The temporary file must never be the file itself, whatever its extension.
+    #[test]
+    fn test_save_peers_atomic_to_a_tmp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.tmp");
+        let first: Vec<SocketAddr> = vec!["10.0.0.1:7946".parse().unwrap()];
+        let second: Vec<SocketAddr> = vec!["10.0.0.2:7946".parse().unwrap()];
+        for peers in [first, second] {
+            persistence::save_peers_atomic(&path, &peers).unwrap();
+            assert_eq!(persistence::load_peers(&path).unwrap(), peers);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[cfg(feature = "quic")]
@@ -1138,8 +1222,7 @@ mod tests {
         assert_eq!(loaded.len(), 2);
 
         // Temp file should not exist
-        let temp_path = path.with_extension("tmp");
-        assert!(!temp_path.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 
         // Cleanup
         fs::remove_file(&path).ok();

@@ -66,6 +66,8 @@ pub struct PlumtreeSyncStrategy<I, S: MessageStore> {
     peers: Arc<PeerState<I>>,
     config: SyncConfig,
     shutdown: Arc<AtomicBool>,
+    /// Wakes `run_background_sync` when [`SyncStrategy::shutdown`] is called.
+    shutdown_notify: event_listener::Event,
 }
 
 impl<I, S> PlumtreeSyncStrategy<I, S>
@@ -95,6 +97,7 @@ where
             peers,
             config,
             shutdown,
+            shutdown_notify: event_listener::Event::new(),
         }
     }
 
@@ -167,8 +170,15 @@ where
                 break;
             }
 
-            // Wait for sync interval
-            futures_timer::Delay::new(self.config.sync_interval).await;
+            // Wait for sync interval, or for shutdown. Register for the
+            // notification before re-checking the flag, so a shutdown racing
+            // the check above is not slept through.
+            let stopped = self.shutdown_notify.listen();
+            if self.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let interval = futures_timer::Delay::new(self.config.sync_interval);
+            futures::future::select(stopped, interval).await;
 
             // Check for shutdown after waking
             if self.shutdown.load(Ordering::Acquire) {
@@ -189,7 +199,14 @@ where
         from: I,
         message: SyncMessage,
     ) -> SyncResult<Vec<SyncMessage>> {
-        handle_sync_message_common(&self.sync_handler, from, message, self.config.sync_window).await
+        handle_sync_message_common(
+            &self.sync_handler,
+            from,
+            message,
+            self.config.sync_window,
+            self.config.max_batch_size,
+        )
+        .await
     }
 
     fn is_enabled(&self) -> bool {
@@ -213,6 +230,7 @@ where
         // otherwise runs for the lifetime of the process and pins the node's
         // store and peer state.
         self.shutdown.store(true, Ordering::Release);
+        self.shutdown_notify.notify(usize::MAX);
     }
 }
 
@@ -395,6 +413,45 @@ mod tests {
             assert!(!matches); // Should not match
         } else {
             panic!("expected a single SyncResponse, got {:?}", replies);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_plumtree_strategy_honors_max_batch_size() {
+        use crate::storage::StoredMessage;
+
+        let store = Arc::new(MemoryStore::new(1000));
+        let sync_handler = Arc::new(SyncHandler::new(store.clone()));
+        for i in 0..20u64 {
+            let id = MessageId::from_parts(1000 + i, i, 0);
+            let msg = StoredMessage::with_timestamp(id, 0, Bytes::from_static(b"m"), 1000 + i);
+            store.insert(&msg).await.unwrap();
+            sync_handler.record_message(id, b"m");
+        }
+        let strategy = PlumtreeSyncStrategy::new(
+            0u64,
+            sync_handler,
+            Arc::new(PeerState::new()),
+            SyncConfig::enabled().with_max_batch_size(7),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let request = SyncMessage::Request {
+            root_hash: [1u8; 32],
+            time_start: 0,
+            time_end: u64::MAX,
+        };
+        let replies = strategy.handle_sync_message(1u64, request).await.unwrap();
+        match replies.as_slice() {
+            [SyncMessage::Response {
+                message_ids,
+                has_more,
+                ..
+            }] => {
+                assert_eq!(message_ids.len(), 7);
+                assert!(has_more);
+            }
+            other => panic!("expected a single SyncResponse, got {:?}", other),
         }
     }
 

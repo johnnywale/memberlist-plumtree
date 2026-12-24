@@ -74,6 +74,87 @@ impl<S: MessageStore> SyncHandler<S> {
         time_range: (u64, u64),
         offset: usize,
     ) -> SyncResponse {
+        self.sync_response_page(
+            remote_root_hash,
+            time_range,
+            offset,
+            MAX_SYNC_IDS_PER_RESPONSE,
+        )
+        .await
+    }
+
+    /// Answer a SyncRequest without ever cutting a millisecond in half.
+    ///
+    /// The requester resumes after the newest timestamp it was sent, so IDs of
+    /// that millisecond that are not in this answer would never be listed: on
+    /// each later round the same first page comes up again. If they do not fit
+    /// into one response, the answer spans several, and only the last of them
+    /// reports whether later messages follow.
+    ///
+    /// `page_size` bounds the IDs in one response, within the wire limit.
+    pub(crate) async fn answer_sync_request(
+        &self,
+        remote_root_hash: [u8; 32],
+        time_range: (u64, u64),
+        page_size: usize,
+    ) -> Vec<SyncResponse> {
+        let page_size = page_size.clamp(1, MAX_SYNC_IDS_PER_RESPONSE);
+        let SyncResponse {
+            matches,
+            mut message_ids,
+            mut has_more,
+        } = self
+            .sync_response_page(remote_root_hash, time_range, 0, page_size)
+            .await;
+
+        if let (true, Some(last)) = (has_more, message_ids.last().copied()) {
+            let newest = last.timestamp();
+            let all_of_newest = self.store.get_range(newest, newest, usize::MAX, 0).await;
+            // A store filled by other means may use timestamps unrelated to the
+            // IDs. There is no millisecond to complete then.
+            if let Some(ids) = all_of_newest
+                .ok()
+                .map(|(ids, _)| ids)
+                .filter(|ids| ids.contains(&last))
+            {
+                message_ids.retain(|id| id.timestamp() != newest);
+                message_ids.extend(ids);
+                has_more = newest < time_range.1
+                    && self
+                        .store
+                        .get_range(newest + 1, time_range.1, 1, 0)
+                        .await
+                        .map_or(true, |(later, _)| !later.is_empty());
+            }
+        }
+
+        let mut responses: Vec<SyncResponse> = message_ids
+            .chunks(page_size)
+            .map(|ids| SyncResponse {
+                matches,
+                message_ids: ids.to_vec(),
+                has_more: false,
+            })
+            .collect();
+        match responses.last_mut() {
+            Some(last) => last.has_more = has_more,
+            None => responses.push(SyncResponse {
+                matches,
+                message_ids: Vec::new(),
+                has_more,
+            }),
+        }
+        responses
+    }
+
+    /// One page of the answer to a SyncRequest.
+    async fn sync_response_page(
+        &self,
+        remote_root_hash: [u8; 32],
+        time_range: (u64, u64),
+        offset: usize,
+        page_size: usize,
+    ) -> SyncResponse {
         // Compare only the window the response can speak about.
         let (local_hash, functional) = {
             let state = self.sync_state.read();
@@ -110,12 +191,7 @@ impl<S: MessageStore> SyncHandler<S> {
         // Mismatch found - fetch this page of IDs from store (lock released)
         let (local_ids, has_more) = self
             .store
-            .get_range(
-                time_range.0,
-                time_range.1,
-                MAX_SYNC_IDS_PER_RESPONSE,
-                offset,
-            )
+            .get_range(time_range.0, time_range.1, page_size, offset)
             .await
             .unwrap_or((vec![], false));
 
@@ -229,6 +305,14 @@ impl<S: MessageStore> SyncHandler<S> {
         self.sync_state.read().root_hash_in_window(start, end)
     }
 
+    /// Whether root hashes are actually computed in this build.
+    ///
+    /// `false` without the `sync` cargo feature, where every root hash is zero
+    /// and two equal hashes say nothing about the messages behind them.
+    pub fn is_functional(&self) -> bool {
+        self.sync_state.read().is_functional()
+    }
+
     /// Get the number of messages tracked in sync state.
     pub fn len(&self) -> usize {
         self.sync_state.read().len()
@@ -249,6 +333,14 @@ impl<S: MessageStore> SyncHandler<S> {
     /// Use with caution - this will require a full rebuild of the sync state.
     pub fn clear(&self) {
         self.sync_state.write().clear();
+    }
+
+    /// Remove every message created before `older_than` from sync state.
+    ///
+    /// Call this after pruning the store with the same cutoff. Unlike a rebuild
+    /// from the store's contents, it cannot lose a message recorded meanwhile.
+    pub fn prune_before(&self, older_than: u64) {
+        self.sync_state.write().prune_before(older_than);
     }
 
     /// Rebuild sync state from a set of messages.

@@ -51,6 +51,13 @@ const SCORE_SCALE: f64 = 1000.0;
 /// Minimum RTT in milliseconds to prevent division by zero and extreme scores.
 const MIN_RTT_MS: f64 = 0.1;
 
+/// Most RTT samples that count as successes when weighing failures.
+///
+/// Transports sample the RTT of an open connection continuously, whether or not
+/// the peer answers requests. Counted in full, an hour of samples would make any
+/// number of failures vanish from the loss rate.
+const MAX_SAMPLES_IN_LOSS_RATE: u32 = 20;
+
 /// Configuration for peer scoring.
 #[derive(Debug, Clone)]
 pub struct ScoringConfig {
@@ -301,13 +308,7 @@ impl PeerScore {
         let base_score = config.compute_base_score(self.rtt_ema_ms);
 
         // Apply loss penalty using effective (decayed) failures
-        let total_attempts = self.sample_count as f64 + self.effective_failure;
-        let loss_rate = if total_attempts > 0.0 {
-            self.effective_failure / total_attempts
-        } else {
-            0.0
-        };
-        let penalty = 1.0 + loss_rate * config.loss_penalty;
+        let penalty = 1.0 + self.loss_fraction() * config.loss_penalty;
 
         self.score = base_score / penalty;
     }
@@ -335,11 +336,18 @@ impl PeerScore {
         let mut copy = self.clone();
         copy.apply_decay(Instant::now(), config);
 
-        let total = self.sample_count as f64 + copy.effective_failure;
-        if total == 0.0 {
-            0.0
+        copy.loss_fraction()
+    }
+
+    /// Share of failures among the recent outcomes, from the failures as decayed
+    /// so far.
+    fn loss_fraction(&self) -> f64 {
+        let samples = f64::from(self.sample_count.min(MAX_SAMPLES_IN_LOSS_RATE));
+        let total = samples + self.effective_failure;
+        if total > 0.0 {
+            self.effective_failure / total
         } else {
-            copy.effective_failure / total
+            0.0
         }
     }
 
@@ -700,6 +708,24 @@ mod tests {
         // Check raw vs effective failures
         assert_eq!(score2.raw_failure_count(), 2);
         assert!(score2.effective_failure_weight(&scoring.config) > 0.0);
+    }
+
+    /// A connection that stays open is sampled for as long as it lives. That
+    /// must not hide that the peer behind it leaves requests unanswered.
+    #[test]
+    fn test_rtt_samples_do_not_drown_out_failures() {
+        let scoring: PeerScoring<u64> = PeerScoring::new(ScoringConfig::default());
+        for _ in 0..2000 {
+            scoring.record_rtt(&1, Duration::from_millis(50));
+            scoring.record_rtt(&2, Duration::from_millis(50));
+        }
+        for _ in 0..10 {
+            scoring.record_failure(&2);
+        }
+
+        let good = scoring.normalized_score(&1, 0.5);
+        let failing = scoring.normalized_score(&2, 0.5);
+        assert!(failing < good * 0.9, "good={good} failing={failing}");
     }
 
     #[test]

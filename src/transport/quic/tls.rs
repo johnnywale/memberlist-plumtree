@@ -458,6 +458,9 @@ pub(crate) fn build_server_config_full(
     // Apply transport configuration
     let transport = Arc::get_mut(&mut config.transport).unwrap();
     apply_transport_config(transport, quic_config)?;
+    if let Some(quic_config) = quic_config {
+        config.migration(quic_config.migration.enabled);
+    }
 
     Ok(config)
 }
@@ -501,7 +504,10 @@ fn build_rustls_server_config(
 
     // Enable 0-RTT early data on server if configured
     if let Some(max_early) = max_early_data {
-        config.max_early_data_size = max_early;
+        // QUIC allows only 0 or `u32::MAX` here (RFC 9001, 4.6.1); flow control
+        // bounds the actual amount. rustls rejects any other value when a
+        // connection arrives, and quinn panics on that rejection.
+        config.max_early_data_size = if max_early == 0 { 0 } else { u32::MAX };
         config.send_half_rtt_data = true;
         tracing::debug!(max_early_data = max_early, "0-RTT enabled on server");
     }
@@ -551,7 +557,11 @@ fn apply_transport_config(
             .unwrap_or(u32::MAX)
             .into(),
     );
-    transport.send_window(config.streams.send_buffer.try_into().unwrap_or(u32::MAX) as u64);
+    // quinn's send window covers the whole connection, `send_buffer` one stream.
+    transport.send_window(
+        (config.streams.send_buffer as u64)
+            .saturating_mul(u64::from(config.streams.max_uni_streams.max(1))),
+    );
 
     // Congestion control
     match config.congestion.controller {
@@ -568,17 +578,19 @@ fn apply_transport_config(
     transport.initial_rtt(config.congestion.initial_rtt);
     transport.initial_mtu(config.congestion.max_udp_payload);
 
-    // Migration settings
+    // Migration settings (see also `build_server_config_full`: only the server
+    // side decides whether a peer may move to a new address)
     if !config.migration.enabled {
         transport.allow_spin(false);
-        // Note: quinn doesn't have a direct "disable migration" setting,
-        // but we can reduce path validation timeout
     }
 
     // Datagram settings
     if config.datagram.enabled {
-        transport.datagram_receive_buffer_size(Some(config.datagram.max_datagram_size as usize));
-        transport.datagram_send_buffer_size(config.datagram.max_datagram_size as usize);
+        // These buffers queue datagrams; sized for a single one, each new
+        // datagram would evict the one before it.
+        const DATAGRAM_BUFFER: usize = 1024 * 1024;
+        transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
+        transport.datagram_send_buffer_size(DATAGRAM_BUFFER);
     }
 
     tracing::debug!(
@@ -656,14 +668,17 @@ pub(crate) fn client_config_full(
         }
     }
 
-    let config = quinn::ClientConfig::new(Arc::new(
+    let mut config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
             .map_err(|e| QuicError::TlsConfig(e.to_string()))?,
     ));
 
-    // Note: quinn::ClientConfig doesn't expose transport config directly
-    // Transport settings are applied on the server side only
-    // Client inherits settings from the connection/endpoint
+    // Outbound connections do not inherit the server's settings. This transport
+    // sends only on connections it opened, so without this the configured idle
+    // timeout, keep-alive and congestion control would never apply to a send.
+    let mut transport = quinn::TransportConfig::default();
+    apply_transport_config(&mut transport, quic_config)?;
+    config.transport_config(Arc::new(transport));
 
     Ok(config)
 }

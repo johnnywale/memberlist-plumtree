@@ -17,7 +17,7 @@ use std::{fmt::Debug, hash::Hash, sync::Arc};
 use crate::{
     encode_plumtree_message,
     plumtree::{OutgoingMessage, Plumtree, PlumtreeDelegate, PlumtreeHandle},
-    transport::Transport,
+    transport::{send_per_peer, Transport},
 };
 
 /// Runs all Plumtree background tasks with proper unicast transport.
@@ -118,28 +118,30 @@ where
     }
 
     /// Run the outgoing message processor with proper unicast delivery.
+    ///
+    /// Peers are served independently, so one that is unreachable or slow
+    /// delays only its own messages.
     pub async fn run_outgoing_processor(&self) {
-        while let Some(outgoing) = self.handle.next_outgoing().await {
-            let OutgoingMessage {
-                target, message, ..
-            } = outgoing;
-
-            // Encode the message
-            let encoded = encode_plumtree_message(&message);
-
-            // Send to specific target via unicast
-            if let Some(target) = target {
-                if let Err(e) = self.transport.send_to(&target, encoded).await {
-                    tracing::warn!("failed to send message to {:?}: {}", target, e);
+        let messages = futures::stream::unfold(&self.handle, |handle| async move {
+            while let Some(outgoing) = handle.next_outgoing().await {
+                let OutgoingMessage {
+                    target, message, ..
+                } = outgoing;
+                if let Some(target) = target {
+                    return Some(((target, message), handle));
                 }
-            } else {
                 // This should not happen in normal operation - all Plumtree messages
                 // after initial broadcast are unicast
                 tracing::warn!(
                     "received broadcast message in transport runner - this is unexpected"
                 );
             }
-        }
+            None
+        });
+        send_per_peer(self.transport.as_ref(), messages, |message| {
+            encode_plumtree_message(&message)
+        })
+        .await;
     }
 
     /// Get a reference to the Plumtree instance.

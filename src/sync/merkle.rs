@@ -221,6 +221,21 @@ impl SyncState {
         // No-op without sync feature
     }
 
+    /// Remove every message created before `older_than` (milliseconds since
+    /// UNIX epoch).
+    pub fn prune_before(&mut self, older_than: u64) {
+        let root_hash = &mut self.root_hash;
+        self.leaves.retain(|id, hash| {
+            let keep = id.timestamp() >= older_than;
+            if !keep {
+                for (dest, src) in root_hash.iter_mut().zip(hash.iter()) {
+                    *dest ^= src;
+                }
+            }
+            keep
+        });
+    }
+
     /// Clear all messages from the sync state.
     pub fn clear(&mut self) {
         self.leaves.clear();
@@ -401,6 +416,22 @@ mod tests {
         assert!(state.contains(&id2));
         // Hash should be different with two messages
         assert_ne!(state.root_hash(), hash_with_one);
+    }
+
+    #[test]
+    fn test_prune_before() {
+        let old = MessageId::from_parts(10, 0, 0);
+        let kept = MessageId::from_parts(20, 0, 0);
+        let mut state = SyncState::new();
+        state.insert(old, b"old");
+        state.insert(kept, b"kept");
+
+        let mut expected = SyncState::new();
+        expected.insert(kept, b"kept");
+
+        state.prune_before(20);
+        assert!(!state.contains(&old));
+        assert_eq!(state.root_hash(), expected.root_hash());
     }
 
     #[test]

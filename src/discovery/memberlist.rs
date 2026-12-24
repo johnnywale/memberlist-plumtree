@@ -389,6 +389,38 @@ impl<I, A, D> PlumtreeNodeDelegate<I, A, D> {
     }
 }
 
+impl<I, A, D> PlumtreeNodeDelegate<I, A, D>
+where
+    I: Clone + Eq + Hash + Ord,
+{
+    /// Report role changes to the callbacks and to the peers themselves.
+    fn announce_role_changes(&self, changes: &crate::peer_state::RebalanceResult<I>) {
+        self.peers.notify_role_changes(changes);
+
+        if let Some(ref on_promotion) = self.on_promotion {
+            for peer in &changes.promoted {
+                on_promotion(peer);
+            }
+        }
+        if let Some(ref on_demotion) = self.on_demotion {
+            for peer in &changes.demoted {
+                on_demotion(peer);
+            }
+        }
+
+        #[cfg(feature = "metrics")]
+        {
+            for _ in &changes.promoted {
+                crate::metrics::record_peer_promotion();
+            }
+            for _ in &changes.demoted {
+                crate::metrics::record_peer_demotion();
+            }
+            self.peers.publish_gauges();
+        }
+    }
+}
+
 impl<I, A, D> NodeDelegate for PlumtreeNodeDelegate<I, A, D>
 where
     I: Id + IdCodec + Clone + Send + Sync + 'static,
@@ -551,58 +583,23 @@ where
     type Address = A;
 
     async fn notify_join(&self, node: Arc<NodeState<Self::Id, Self::Address>>) {
-        // Capture state before add (for accurate delta tracking)
-        #[cfg(feature = "metrics")]
-        let stats_before = self.peers.stats();
-
         // Sync: Add to Plumtree peers with hash ring-based auto-classification
         // This ensures new peers are placed correctly in the topology
-        let result = self
-            .peers
-            .add_peer_auto(node.id().clone(), self.max_peers, self.eager_fanout);
+        let (_result, changes) =
+            self.peers
+                .add_peer_tracked(node.id().clone(), self.max_peers, self.eager_fanout, true);
+        self.announce_role_changes(&changes);
 
-        // Record metrics based on actual state change (handles internal rebalancing)
         #[cfg(feature = "metrics")]
         {
             use crate::peer_state::AddPeerResult;
-            match result {
-                AddPeerResult::AddedEager
-                | AddPeerResult::AddedLazy
-                | AddPeerResult::AddedAfterEviction => {
-                    let stats_after = self.peers.stats();
-
-                    // Track total peer change
-                    let total_before = stats_before.eager_count + stats_before.lazy_count;
-                    let total_after = stats_after.eager_count + stats_after.lazy_count;
-                    if total_after > total_before {
-                        crate::metrics::record_peer_added();
-                        crate::metrics::inc_total_peers();
-                        crate::metrics::inc_peers_healthy();
-                    }
-
-                    // Track eager/lazy changes (including rebalancing effects)
-                    if stats_after.eager_count > stats_before.eager_count {
-                        for _ in 0..(stats_after.eager_count - stats_before.eager_count) {
-                            crate::metrics::inc_eager_peers();
-                        }
-                    } else if stats_before.eager_count > stats_after.eager_count {
-                        for _ in 0..(stats_before.eager_count - stats_after.eager_count) {
-                            crate::metrics::dec_eager_peers();
-                        }
-                    }
-
-                    if stats_after.lazy_count > stats_before.lazy_count {
-                        for _ in 0..(stats_after.lazy_count - stats_before.lazy_count) {
-                            crate::metrics::inc_lazy_peers();
-                        }
-                    } else if stats_before.lazy_count > stats_after.lazy_count {
-                        for _ in 0..(stats_before.lazy_count - stats_after.lazy_count) {
-                            crate::metrics::dec_lazy_peers();
-                        }
-                    }
-                }
-                _ => {}
+            if matches!(
+                _result,
+                AddPeerResult::AddedEager | AddPeerResult::AddedLazy
+            ) {
+                crate::metrics::record_peer_added();
             }
+            self.peers.publish_gauges();
         }
 
         self.inner.notify_join(node).await;
@@ -614,23 +611,9 @@ where
 
         // Record metrics for peer removal
         #[cfg(feature = "metrics")]
-        {
-            use crate::peer_state::RemovePeerResult;
-            match result {
-                RemovePeerResult::RemovedEager => {
-                    crate::metrics::record_peer_removed();
-                    crate::metrics::dec_total_peers();
-                    crate::metrics::dec_eager_peers();
-                    crate::metrics::dec_peers_healthy();
-                }
-                RemovePeerResult::RemovedLazy => {
-                    crate::metrics::record_peer_removed();
-                    crate::metrics::dec_total_peers();
-                    crate::metrics::dec_lazy_peers();
-                    crate::metrics::dec_peers_healthy();
-                }
-                RemovePeerResult::NotFound => {}
-            }
+        if result != crate::peer_state::RemovePeerResult::NotFound {
+            crate::metrics::record_peer_removed();
+            self.peers.publish_gauges();
         }
 
         // If an eager peer was removed, rebalance to promote a lazy peer
@@ -638,32 +621,7 @@ where
         if result.was_eager() {
             let rebalance_result = self.peers.rebalance(self.eager_fanout);
 
-            // Trigger callbacks for any peers that were promoted or demoted
-            if let Some(ref on_promotion) = self.on_promotion {
-                for peer in &rebalance_result.promoted {
-                    on_promotion(peer);
-                }
-            }
-            if let Some(ref on_demotion) = self.on_demotion {
-                for peer in &rebalance_result.demoted {
-                    on_demotion(peer);
-                }
-            }
-
-            // Record metrics for promotions/demotions from rebalance
-            #[cfg(feature = "metrics")]
-            {
-                for _ in &rebalance_result.promoted {
-                    crate::metrics::record_peer_promotion();
-                    crate::metrics::inc_eager_peers();
-                    crate::metrics::dec_lazy_peers();
-                }
-                for _ in &rebalance_result.demoted {
-                    crate::metrics::record_peer_demotion();
-                    crate::metrics::dec_eager_peers();
-                    crate::metrics::inc_lazy_peers();
-                }
-            }
+            self.announce_role_changes(&rebalance_result);
         }
 
         self.inner.notify_leave(node).await;
@@ -875,6 +833,7 @@ where
             // Try to extract socket address from the node's address
             // The actual extraction depends on the address type
             if let Some(addr) = extract_socket_addr(&node) {
+                let addr = self.bridge.quic_addr(addr);
                 resolver.add_peer(node_id.clone(), addr);
                 if self.bridge.config.log_changes {
                     tracing::info!(
@@ -889,7 +848,7 @@ where
         // Step 2: Add peer to Plumtree topology
         // This will automatically classify the peer as eager or lazy based on
         // the hash ring topology and fanout settings
-        self.bridge.pm.add_peer(node_id.clone());
+        self.bridge.add_peer(node_id.clone());
 
         if self.bridge.config.log_changes {
             let stats = self.bridge.pm.peer_stats();
@@ -936,6 +895,7 @@ where
         #[cfg(feature = "quic")]
         if let Some(ref resolver) = self.bridge.resolver {
             if let Some(addr) = extract_socket_addr(&node) {
+                let addr = self.bridge.quic_addr(addr);
                 let node_id = node.id().clone();
                 resolver.update_peer(node_id.clone(), addr);
                 if self.bridge.config.log_changes {
@@ -1201,6 +1161,35 @@ where
     tasks: parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
+/// Addresses of all online members, where they can be read.
+async fn alive_addresses<T, D>(
+    memberlist: &memberlist_core::Memberlist<T, D>,
+) -> std::collections::HashSet<SocketAddr>
+where
+    T: memberlist_core::transport::Transport,
+    D: memberlist_core::delegate::Delegate<Id = T::Id, Address = T::ResolvedAddress>,
+{
+    let members = memberlist.online_members().await;
+    members
+        .iter()
+        .filter_map(|member| socket_addr_of(member.address()))
+        .collect()
+}
+
+/// Read a socket address out of a transport's address type.
+fn socket_addr_of<A: std::fmt::Display + 'static>(addr: &A) -> Option<SocketAddr> {
+    // Try direct SocketAddr
+    if let Some(socket_addr) = (addr as &dyn std::any::Any).downcast_ref::<SocketAddr>() {
+        return Some(*socket_addr);
+    }
+
+    // Fall back to parsing the address's Display form. Transports whose
+    // `ResolvedAddress` is a wrapper around a socket address (rather than a
+    // bare `SocketAddr`) render as "host:port", so this recovers them
+    // without needing to know each concrete type.
+    addr.to_string().parse::<SocketAddr>().ok()
+}
+
 impl<I, PD, T, D> MemberlistStack<I, PD, T, D>
 where
     I: Id + IdCodec + memberlist_core::proto::Data + Clone + Ord + Send + Sync + 'static,
@@ -1378,40 +1367,10 @@ where
         }));
 
         // Spawn the unicast sender that uses memberlist's reliable send
-        let unicast_rx = self.bridge.pm.unicast_receiver_raw();
-        let memberlist_unicast = self.memberlist.clone();
+        let pm_unicast = self.bridge.pm.clone();
+        let unicast_transport = MemberlistTransportAdapter::new(self.memberlist.clone());
         tasks.push(tokio::spawn(async move {
-            while let Ok(envelope) = unicast_rx.recv().await {
-                let target_id = envelope.target().clone();
-
-                // Encode the message (compression is already handled by Plumtree core)
-                let encoded = envelope.encode();
-
-                // Look up the target node's address from memberlist
-                // Iterate through online members to find the target
-                let members = memberlist_unicast.online_members().await;
-                let target_member = members.iter().find(|m| m.id() == &target_id);
-
-                // Note: Peer health metrics are tracked incrementally via
-                // inc_peers_healthy/dec_peers_healthy in notify_join/notify_leave
-
-                if let Some(member) = target_member {
-                    // Send via memberlist's reliable TCP channel
-                    let addr = member.address();
-                    if let Err(e) = memberlist_unicast.send_reliable(addr, encoded).await {
-                        tracing::warn!(
-                            target = ?target_id,
-                            error = %e,
-                            "failed to send unicast message via memberlist"
-                        );
-                    }
-                } else {
-                    tracing::debug!(
-                        target = ?target_id,
-                        "target node not found in memberlist, message dropped"
-                    );
-                }
-            }
+            pm_unicast.run_unicast_sender(unicast_transport).await;
         }));
 
         // Spawn the anti-entropy sync task using memberlist as transport
@@ -1650,6 +1609,22 @@ where
             .map_err(|e| MemberlistStackError::LeaveFailed(format!("{}", e)))
     }
 
+    /// Addresses of all online members except this node.
+    ///
+    /// This node is told apart by its ID. `advertise_addr` is whatever the caller
+    /// passed in and may be a wildcard, unlike the address memberlist lists. Its
+    /// own address must stay out of a saved peer list: joining it always
+    /// succeeds, which would hide that every real seed was unreachable.
+    async fn other_member_addresses(&self) -> Vec<SocketAddr> {
+        let members = self.memberlist.online_members().await;
+        let addrs: std::collections::HashSet<SocketAddr> = members
+            .iter()
+            .filter(|member| member.id() != self.bridge.local_id())
+            .filter_map(|member| socket_addr_of(member.address()))
+            .collect();
+        addrs.into_iter().collect()
+    }
+
     /// Shutdown the entire stack.
     ///
     /// This shuts down both Plumtree and Memberlist, then reclaims the
@@ -1660,6 +1635,18 @@ where
     /// this never hangs on a task that misses the signal.
     pub async fn shutdown(&self) -> Result<(), MemberlistStackError> {
         self.bridge.shutdown();
+
+        // Keep the other members' addresses for the next start. Skipped when
+        // there are none, so that an isolated node does not replace a useful
+        // file with an empty one.
+        if let Some(ref path) = self.bridge.config.persistence_path {
+            let addrs = self.other_member_addresses().await;
+            if !addrs.is_empty() {
+                if let Err(e) = crate::bridge::persistence::save_peers_atomic(path, &addrs) {
+                    tracing::warn!(path = ?path, error = %e, "failed to save known peers");
+                }
+            }
+        }
 
         let result = self
             .memberlist
@@ -1793,6 +1780,8 @@ where
         }
 
         let handle_clone = handle.clone();
+        #[cfg(feature = "tokio")]
+        let pm = self.bridge.pm.clone();
         let memberlist = self.memberlist.clone();
         let local_id = self.bridge.local_id().clone();
         let seeds = config.static_seeds.clone();
@@ -1801,7 +1790,7 @@ where
         // Spawn the background task using the runtime
         // Note: This requires a tokio runtime to be available
         #[cfg(feature = "tokio")]
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             tracing::info!(
                 seeds = ?seeds,
                 interval = ?interval,
@@ -1810,24 +1799,26 @@ where
             );
 
             loop {
-                // Check for shutdown
-                if handle_clone.is_shutdown() {
+                // Check for shutdown, of this task or of the whole stack: a
+                // stopped node must not dial its seeds and rejoin.
+                if handle_clone.is_shutdown() || pm.is_shutdown() {
                     tracing::info!("Lazarus task shutting down");
                     break;
                 }
 
-                // Sleep for the configured interval
-                futures_timer::Delay::new(interval).await;
+                // Sleep for the configured interval, but wake when the stack
+                // shuts down
+                pm.plumtree().sleep_until_shutdown(interval).await;
 
                 // Check for shutdown again after sleep
-                if handle_clone.is_shutdown() {
+                if handle_clone.is_shutdown() || pm.is_shutdown() {
                     tracing::info!("Lazarus task shutting down");
                     break;
                 }
 
                 // Get alive member addresses
                 let member_count = memberlist.num_online_members().await;
-                let alive_addrs = Self::get_alive_addresses(&memberlist).await;
+                let alive_addrs = alive_addresses(&memberlist).await;
 
                 // If the cluster has members but none of their addresses could
                 // be read, every seed looks dead and we would re-join them all
@@ -1896,6 +1887,9 @@ where
                 }
             }
         });
+        // Retained so `shutdown()` reclaims it with the other tasks.
+        #[cfg(feature = "tokio")]
+        self.tasks.lock().push(task);
 
         // When tokio is not available, log a warning
         #[cfg(not(feature = "tokio"))]
@@ -1906,49 +1900,7 @@ where
         handle
     }
 
-    /// Get socket addresses of all alive members.
-    ///
-    /// This is used by the Lazarus task to check which seeds are currently alive.
-    async fn get_alive_addresses(
-        memberlist: &Memberlist<T, D>,
-    ) -> std::collections::HashSet<SocketAddr> {
-        let mut addrs = std::collections::HashSet::new();
-
-        // Get online members and extract their addresses
-        let members = memberlist.online_members().await;
-        for member in members.iter() {
-            // Try to extract SocketAddr from the node's address
-            // This handles the common case where the address is a SocketAddr
-            if let Some(addr) = Self::extract_member_addr(member) {
-                addrs.insert(addr);
-            }
-        }
-
-        addrs
-    }
-
-    /// Extract socket address from a member node.
-    fn extract_member_addr(
-        node: &std::sync::Arc<memberlist_core::proto::NodeState<I, T::ResolvedAddress>>,
-    ) -> Option<SocketAddr> {
-        use std::any::Any;
-
-        let addr = node.address();
-        let addr_any = addr as &dyn Any;
-
-        // Try direct SocketAddr
-        if let Some(socket_addr) = addr_any.downcast_ref::<SocketAddr>() {
-            return Some(*socket_addr);
-        }
-
-        // Fall back to parsing the address's Display form. Transports whose
-        // `ResolvedAddress` is a wrapper around a socket address (rather than a
-        // bare `SocketAddr`) render as "host:port", so this recovers them
-        // without needing to know each concrete type.
-        addr.to_string().parse::<SocketAddr>().ok()
-    }
-
-    /// Save current cluster members to persistence file.
+    /// Save the other cluster members to persistence file.
     ///
     /// This should be called periodically or on graceful shutdown to save
     /// known peers for recovery after restart.
@@ -1960,10 +1912,7 @@ where
         &self,
         path: &std::path::Path,
     ) -> Result<(), crate::bridge::persistence::PersistenceError> {
-        let addrs: Vec<SocketAddr> = Self::get_alive_addresses(&self.memberlist)
-            .await
-            .into_iter()
-            .collect();
+        let addrs = self.other_member_addresses().await;
 
         crate::bridge::persistence::save_peers_atomic(path, &addrs)?;
 
@@ -2027,6 +1976,79 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Memberlist reports joins and leaves to a delegate that only shares the
+    /// peer state. Peers that change roles because of them must still be told.
+    #[tokio::test]
+    async fn test_node_delegate_announces_role_changes() {
+        use crate::{NoopDelegate, Plumtree, PlumtreeConfig, GRAFT_TOPOLOGY_ONLY};
+        use memberlist_core::{delegate::VoidDelegate, proto::State};
+        use std::collections::BTreeSet;
+
+        let config = PlumtreeConfig::default()
+            .with_eager_fanout(4)
+            .with_hash_ring(true);
+        let (plumtree, handle) = Plumtree::new(0u64, config, NoopDelegate);
+        let (tx, _rx) = async_channel::unbounded();
+        let (_out_tx, out_rx) = async_channel::unbounded();
+        let delegate = PlumtreeNodeDelegate::new(
+            VoidDelegate::<u64, SocketAddr>::default(),
+            tx,
+            out_rx,
+            plumtree.peers().clone(),
+            4,
+            None,
+        );
+        let node = |id: u64| {
+            let addr: SocketAddr = "127.0.0.1:7946".parse().unwrap();
+            Arc::new(NodeState::new(id, addr, State::Alive))
+        };
+        let eager = || -> BTreeSet<u64> { plumtree.peers().eager_peers().into_iter().collect() };
+
+        let (mut grafts, mut prunes) = (0, 0);
+        let joins = (1..=40u64).map(|id| (true, id));
+        let leaves = (1..=35u64).map(|id| (false, id));
+        for (join, peer) in joins.chain(leaves) {
+            let before = eager();
+            if join {
+                delegate.notify_join(node(peer)).await;
+            } else {
+                delegate.notify_leave(node(peer)).await;
+            }
+            let after = eager();
+
+            let mut grafted = BTreeSet::new();
+            let mut pruned = BTreeSet::new();
+            while let Some(out) = handle.try_next_outgoing() {
+                match out.message {
+                    PlumtreeMessage::Graft { message_id, .. } => {
+                        assert_eq!(message_id, GRAFT_TOPOLOGY_ONLY);
+                        grafted.insert(out.target.unwrap());
+                    }
+                    PlumtreeMessage::Prune => {
+                        pruned.insert(out.target.unwrap());
+                    }
+                    other => panic!("unexpected message {other:?}"),
+                }
+            }
+            grafts += grafted.len();
+            prunes += pruned.len();
+
+            // The one that joins or leaves itself is not told anything.
+            let others = |a: &BTreeSet<u64>, b: &BTreeSet<u64>| -> BTreeSet<u64> {
+                a.difference(b).copied().filter(|p| *p != peer).collect()
+            };
+            assert_eq!(grafted, others(&after, &before), "join={join} {peer}");
+            assert_eq!(pruned, others(&before, &after), "join={join} {peer}");
+        }
+        assert!(grafts > 0 && prunes > 0, "{grafts} grafts, {prunes} prunes");
+
+        // The delegate must not keep the outgoing channel open by itself.
+        drop(plumtree);
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), handle.next_outgoing());
+        assert!(end.await.expect("the channel is closed").is_none());
+        drop(delegate);
+    }
 
     #[test]
     fn test_config_builder() {

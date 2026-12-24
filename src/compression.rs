@@ -294,8 +294,9 @@ fn decompress_zstd(data: &[u8], max_output: usize) -> Result<Bytes, CompressionE
     Ok(Bytes::from(decompressed))
 }
 
-// Stub implementations when compression feature is disabled
-// These provide API compatibility - data passes through unchanged
+// Stub implementations when compression feature is disabled.
+// `compress` passes data through unchanged, so callers send it uncompressed.
+// `decompress` must not do the same: see below.
 #[cfg(not(feature = "compression"))]
 #[allow(dead_code)]
 pub fn compress(data: &[u8], _algorithm: CompressionAlgorithm) -> Result<Bytes, CompressionError> {
@@ -306,9 +307,17 @@ pub fn compress(data: &[u8], _algorithm: CompressionAlgorithm) -> Result<Bytes, 
 #[allow(dead_code)]
 pub fn decompress(
     data: &[u8],
-    _algorithm: CompressionAlgorithm,
+    algorithm: CompressionAlgorithm,
     max_output: usize,
 ) -> Result<Bytes, CompressionError> {
+    // A peer built with `compression` can send compressed payloads. Returning
+    // them as-is would hand the application still-compressed bytes that it
+    // cannot tell apart from a real message.
+    if !matches!(algorithm, CompressionAlgorithm::None) {
+        return Err(CompressionError::DecompressFailed(
+            "payload is compressed but this build lacks the `compression` feature".to_string(),
+        ));
+    }
     if data.len() > max_output {
         return Err(CompressionError::OutputTooLarge(max_output));
     }
@@ -735,5 +744,17 @@ mod tests {
         // Should still decompress correctly (passes through uncompressed)
         let decompressed = decompress_payload(&compressed, 1 << 20).unwrap();
         assert_eq!(decompressed.as_ref(), original.as_slice());
+    }
+
+    #[cfg(not(feature = "compression"))]
+    #[test]
+    fn test_compressed_payload_is_rejected_without_the_feature() {
+        // zstd flags byte followed by bytes this build cannot decode.
+        let payload = [flags::encode(true, 2), 0x28, 0xb5, 0x2f, 0xfd];
+        assert!(decompress_payload(&payload, 1024).is_err());
+
+        // Uncompressed payloads still pass.
+        let raw = decompress_payload(&[0, b'h', b'i'], 1024).unwrap();
+        assert_eq!(raw.as_ref(), b"hi");
     }
 }

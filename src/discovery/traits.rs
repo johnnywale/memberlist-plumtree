@@ -66,7 +66,7 @@ where
     I: Clone + Eq + Hash + Debug + Send + Sync + 'static,
 {
     /// Handle type for controlling the discovery process.
-    type Handle: DiscoveryHandle;
+    type Handle: DiscoveryHandle + 'static;
 
     /// Start the discovery process.
     ///

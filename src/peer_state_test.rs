@@ -1572,6 +1572,139 @@ mod tests {
         assert_eq!(state.lazy_count(), 5);
     }
 
+    /// The caps must also hold on the path that peers actually join through.
+    #[test]
+    fn test_caps_hold_for_automatic_classification() {
+        for ring in [false, true] {
+            let state = PeerStateBuilder::new()
+                .with_local_id(0u64)
+                .use_hash_ring(ring)
+                .with_max_eager_peers(2)
+                .with_max_lazy_peers(5)
+                .build();
+            for peer in 1..=40u64 {
+                state.add_peer_auto(peer, None, 4);
+                assert!(state.eager_count() <= 2, "ring={ring}");
+                assert!(state.lazy_count() <= 5, "ring={ring}");
+            }
+            // Late joiners still get in, by replacing an earlier lazy peer.
+            assert_eq!(state.stats().total(), 7, "ring={ring}");
+            let topology = state.topology();
+            assert!(
+                topology.eager.iter().chain(&topology.lazy).any(|p| *p > 20),
+                "ring={ring}"
+            );
+            // The replaced ones are kept in reserve, not forgotten.
+            assert_eq!(state.total_count(), 40, "ring={ring}");
+
+            assert!(!state.needs_repair(4));
+            state.rebalance(4);
+            assert!(state.try_rebalance(4));
+            assert_eq!(state.promote_nearest_lazy(), None);
+            assert_eq!(state.eager_count(), 2, "ring={ring}");
+        }
+    }
+
+    /// Peers over the lazy cap are live members: they must take over the slots
+    /// of those that leave, and the ring must be the one of the full cluster.
+    #[test]
+    fn test_reserve_refills_the_lazy_set() {
+        let capped = PeerStateBuilder::new()
+            .with_local_id(0u64)
+            .use_hash_ring(true)
+            .with_max_eager_peers(4)
+            .with_max_lazy_peers(5)
+            .build();
+        let unlimited = PeerStateBuilder::new()
+            .with_local_id(0u64)
+            .use_hash_ring(true)
+            .build();
+        for peer in 1..=40u64 {
+            capped.add_peer_auto(peer, None, 4);
+            unlimited.add_peer_auto(peer, None, 4);
+        }
+
+        for gone in 1..=31u64 {
+            // Both removal paths are in use, by the core and by memberlist's
+            // event delegate.
+            if gone % 2 == 0 {
+                capped.remove_peer(&gone);
+            } else {
+                capped.remove_peer_auto(&gone, 4);
+            }
+            unlimited.remove_peer_auto(&gone, 4);
+            capped.rebalance(4);
+            capped.refresh_lazy_from_reserve();
+
+            assert_eq!(capped.ring_neighbors(), unlimited.ring_neighbors());
+            for neighbor in capped.ring_neighbors() {
+                assert!(capped.is_eager(&neighbor) || capped.is_lazy(&neighbor));
+            }
+            assert_eq!((capped.eager_count(), capped.lazy_count()), (4, 5));
+        }
+        assert_eq!(capped.total_count(), 9);
+    }
+
+    /// The reserve counts towards `max_peers`.
+    #[test]
+    fn test_reserve_respects_max_peers() {
+        let state = PeerStateBuilder::new()
+            .with_local_id(0u64)
+            .use_hash_ring(true)
+            .with_max_eager_peers(2)
+            .with_max_lazy_peers(5)
+            .build();
+        for peer in 1..=40u64 {
+            state.add_peer_auto(peer, Some(10), 2);
+            assert!(state.total_count() <= 10);
+        }
+        assert_eq!(state.total_count(), 10);
+    }
+
+    /// A Graft moves a lazy peer to eager and leaves its slot open until the
+    /// next maintenance round. Joins in between must not exceed `max_peers`.
+    #[test]
+    fn test_reserve_respects_max_peers_after_promotions() {
+        for ring in [false, true] {
+            let state = PeerStateBuilder::new()
+                .with_local_id(0u64)
+                .use_hash_ring(ring)
+                .with_max_lazy_peers(5)
+                .build();
+            for peer in 1..=10u64 {
+                state.add_peer_auto(peer, Some(10), 2);
+            }
+            for peer in 11..=40u64 {
+                // Down to an empty lazy set, where only the reserve can give way.
+                for lazy in state.lazy_peers().into_iter().take(peer as usize % 6) {
+                    state.promote_to_eager(&lazy);
+                }
+                state.add_peer_auto(peer, Some(10), 2);
+                assert!(state.total_count() <= 10, "ring={ring}");
+                state.rebalance(2);
+                state.refresh_lazy_from_reserve();
+            }
+            assert_eq!(state.total_count(), 10, "ring={ring}");
+            assert!(state.contains(&40), "ring={ring}");
+        }
+    }
+
+    /// Prunes move peers into the lazy set without checking the cap.
+    #[test]
+    fn test_lazy_overflow_from_prunes_goes_to_the_reserve() {
+        let state = PeerStateBuilder::new().with_max_lazy_peers(3).build();
+        for peer in 1..=10u64 {
+            state.add_peer_auto(peer, None, 0);
+        }
+        // Grafts and Prunes from peers in reserve.
+        for peer in 1..=10u64 {
+            state.promote_to_eager(&peer);
+            state.demote_to_lazy(&peer);
+        }
+        state.refresh_lazy_from_reserve();
+        assert_eq!((state.lazy_count(), state.total_count()), (3, 10));
+    }
+
     #[test]
     fn test_configurable_ring_neighbor_protection() {
         // Test that max_protected_neighbors controls protection

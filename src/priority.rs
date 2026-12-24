@@ -82,7 +82,10 @@ impl MessagePriority {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PriorityConfig {
-    /// Whether priority queues are enabled
+    /// Whether priority queues are enabled.
+    ///
+    /// When disabled, messages leave in the order they were queued, and all of
+    /// them share the combined `queue_depths`.
     pub enabled: bool,
     /// Maximum queue depth for each priority level
     /// [Critical, High, Normal, Low]
@@ -140,7 +143,8 @@ impl PriorityConfig {
 /// getting more slots per scheduling round based on their weights.
 #[derive(Debug)]
 pub struct PriorityQueue<T> {
-    queues: [VecDeque<T>; 4],
+    /// One queue per priority. With priorities disabled only the first is used.
+    queues: [VecDeque<(T, MessagePriority)>; 4],
     config: PriorityConfig,
     stats: PriorityQueueStats,
 }
@@ -165,13 +169,26 @@ impl<T> PriorityQueue<T> {
     /// Returns `Err(item)` if the queue for that priority is full.
     pub fn push(&mut self, item: T, priority: MessagePriority) -> Result<(), T> {
         let idx = priority.index();
-        if self.queues[idx].len() >= self.config.queue_depths[idx] {
+        let (queue, depth) = if self.config.enabled {
+            (idx, self.config.queue_depths[idx])
+        } else {
+            let combined = self.config.queue_depths.iter();
+            (0, combined.fold(0usize, |sum, d| sum.saturating_add(*d)))
+        };
+        if self.queues[queue].len() >= depth {
             self.stats.dropped[idx].fetch_add(1, Ordering::Relaxed);
             return Err(item);
         }
-        self.queues[idx].push_back(item);
+        self.queues[queue].push_back((item, priority));
         self.stats.enqueued[idx].fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Take the oldest item from one of the queues.
+    fn pop_from(&mut self, queue: usize) -> Option<(T, MessagePriority)> {
+        let entry = self.queues[queue].pop_front()?;
+        self.stats.dequeued[entry.1.index()].fetch_add(1, Ordering::Relaxed);
+        Some(entry)
     }
 
     /// Pop the highest priority item.
@@ -179,14 +196,9 @@ impl<T> PriorityQueue<T> {
     /// Uses weighted fair scheduling to prevent starvation of lower priorities.
     pub fn pop(&mut self) -> Option<(T, MessagePriority)> {
         // Simple priority order - highest first
-        for priority in MessagePriority::ALL {
-            let idx = priority.index();
-            if let Some(item) = self.queues[idx].pop_front() {
-                self.stats.dequeued[idx].fetch_add(1, Ordering::Relaxed);
-                return Some((item, priority));
-            }
-        }
-        None
+        MessagePriority::ALL
+            .into_iter()
+            .find_map(|priority| self.pop_from(priority.index()))
     }
 
     /// Pop up to `count` items using weighted fair scheduling.
@@ -221,9 +233,8 @@ impl<T> PriorityQueue<T> {
             let to_take = slots[idx].min(remaining).min(self.queues[idx].len());
 
             for _ in 0..to_take {
-                if let Some(item) = self.queues[idx].pop_front() {
-                    self.stats.dequeued[idx].fetch_add(1, Ordering::Relaxed);
-                    result.push((item, priority));
+                if let Some(entry) = self.pop_from(idx) {
+                    result.push(entry);
                     remaining -= 1;
                 }
             }
@@ -238,9 +249,8 @@ impl<T> PriorityQueue<T> {
             for priority in MessagePriority::ALL {
                 let idx = priority.index();
                 while remaining > 0 {
-                    if let Some(item) = self.queues[idx].pop_front() {
-                        self.stats.dequeued[idx].fetch_add(1, Ordering::Relaxed);
-                        result.push((item, priority));
+                    if let Some(entry) = self.pop_from(idx) {
+                        result.push(entry);
                         remaining -= 1;
                     } else {
                         break;
@@ -264,7 +274,12 @@ impl<T> PriorityQueue<T> {
 
     /// Get the length of a specific priority queue
     pub fn len_priority(&self, priority: MessagePriority) -> usize {
-        self.queues[priority.index()].len()
+        if self.config.enabled {
+            self.queues[priority.index()].len()
+        } else {
+            let queued = self.queues[0].iter();
+            queued.filter(|(_, p)| *p == priority).count()
+        }
     }
 
     /// Get queue statistics
@@ -451,6 +466,33 @@ mod tests {
         assert_eq!(queue.pop(), Some((4, MessagePriority::Normal)));
         assert_eq!(queue.pop(), Some((1, MessagePriority::Low)));
         assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn test_priority_queue_disabled_is_first_in_first_out() {
+        let config = PriorityConfig {
+            queue_depths: [1, 1, 1, 1],
+            ..PriorityConfig::disabled()
+        };
+        let mut queue: PriorityQueue<u32> = PriorityQueue::new(config);
+
+        queue.push(1, MessagePriority::Low).unwrap();
+        queue.push(2, MessagePriority::Critical).unwrap();
+        queue.push(3, MessagePriority::Low).unwrap();
+        queue.push(4, MessagePriority::High).unwrap();
+        assert_eq!(queue.push(5, MessagePriority::High), Err(5));
+        assert_eq!(queue.len_priority(MessagePriority::Low), 2);
+
+        assert_eq!(queue.pop(), Some((1, MessagePriority::Low)));
+        assert_eq!(
+            queue.pop_batch(8),
+            vec![
+                (2, MessagePriority::Critical),
+                (3, MessagePriority::Low),
+                (4, MessagePriority::High),
+            ]
+        );
+        assert!(queue.is_empty());
     }
 
     #[test]

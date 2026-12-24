@@ -276,6 +276,16 @@ impl RealStack {
         port: u16,
         config: PlumtreeConfig,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::new_with_bridge_config(name, port, config, BridgeConfig::new()).await
+    }
+
+    /// Like `new_with_config`, with a bridge configuration.
+    async fn new_with_bridge_config(
+        name: &str,
+        port: u16,
+        config: PlumtreeConfig,
+        bridge_config: BridgeConfig,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         common::install_panic_hook_filter();
         let node_id = TestNodeId(name.to_string());
         // Use port allocator when port is 0 to avoid Windows socket permission errors
@@ -323,7 +333,7 @@ impl RealStack {
         let advertise_addr = *memberlist.advertise_address();
 
         // Wrap PlumtreeDiscovery in PlumtreeBridge
-        let bridge = PlumtreeBridge::new(pm);
+        let bridge = PlumtreeBridge::with_config(pm, bridge_config);
 
         // Create MemberlistStack from components
         let stack = memberlist_plumtree::MemberlistStack::new(bridge, memberlist, advertise_addr);
@@ -1616,6 +1626,13 @@ async fn test_e2e_peer_persistence_unique_paths() {
             peers.len()
         );
 
+        // Joining its own address always succeeds, so a node must not save it.
+        assert!(
+            !peers.contains(&nodes[i].memberlist_addr()),
+            "Node {} saved its own address",
+            i
+        );
+
         // Verify all addresses are valid and on localhost
         for peer in &peers {
             assert!(
@@ -1834,6 +1851,86 @@ async fn test_e2e_lazarus_seed_recovery() {
     new_seed.shutdown().await;
     node_1.shutdown().await;
     node_2.shutdown().await;
+}
+
+/// `persistence_path` promises that shutdown saves the known peers.
+#[tokio::test]
+async fn test_e2e_shutdown_saves_known_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peers.txt");
+    let bridge_config = BridgeConfig::new().with_persistence_path(path.clone());
+
+    let seed = RealStack::new_with_config("persist-seed", 0, PlumtreeConfig::lan())
+        .await
+        .expect("Failed to create seed");
+    let node = RealStack::new_with_bridge_config(
+        "persist-node",
+        0,
+        PlumtreeConfig::lan(),
+        bridge_config.clone(),
+    )
+    .await
+    .expect("Failed to create node");
+    node.join(seed.memberlist_addr()).await.unwrap();
+    eventually(Duration::from_secs(10), || async {
+        node.num_members().await == 2
+    })
+    .await
+    .expect("Should have 2 members");
+
+    assert!(!path.exists());
+    node.stack.shutdown().await.unwrap();
+    // Only the others: joining itself would always succeed on the next start.
+    let saved = persistence::load_peers(&path).unwrap();
+    assert_eq!(saved, [seed.memberlist_addr()]);
+
+    // An isolated node must not replace the file with one that is of no use,
+    // even if it was told a wildcard address as the one it advertises.
+    let mut alone =
+        RealStack::new_with_bridge_config("persist-alone", 0, PlumtreeConfig::lan(), bridge_config)
+            .await
+            .expect("Failed to create node");
+    alone.stack = memberlist_plumtree::MemberlistStack::new(
+        alone.stack.bridge().clone(),
+        alone.stack.memberlist().clone(),
+        "0.0.0.0:7946".parse().unwrap(),
+    );
+    alone.stack.shutdown().await.unwrap();
+    assert_eq!(persistence::load_peers(&path).unwrap(), saved);
+
+    seed.shutdown().await;
+}
+
+/// A node that was shut down must stop dialing its seeds: a late rejoin would
+/// put it back into the cluster it just left.
+#[tokio::test]
+async fn test_e2e_lazarus_stops_with_the_stack() {
+    let node = RealStack::new_with_config("lazarus-stop", 0, PlumtreeConfig::lan())
+        .await
+        .expect("Failed to create node");
+
+    // Nothing listens on this address, so every cycle probes it.
+    let handle = node.spawn_lazarus_task(
+        BridgeConfig::new()
+            .with_static_seeds(vec!["127.0.0.1:1".parse().unwrap()])
+            .with_lazarus_enabled(true)
+            .with_lazarus_interval(Duration::from_millis(50)),
+    );
+    eventually(Duration::from_secs(10), || async {
+        handle.stats().probes_sent >= 1
+    })
+    .await
+    .expect("Lazarus should probe the missing seed");
+
+    node.shutdown().await;
+
+    let probes = handle.stats().probes_sent;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        handle.stats().probes_sent,
+        probes,
+        "Lazarus must not probe after the stack was shut down"
+    );
 }
 
 // ============================================================================

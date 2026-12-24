@@ -429,6 +429,22 @@ pub fn dec_total_peers() {
     gauge!("plumtree_peer_count").decrement(1.0);
 }
 
+/// Apply the difference between two peer counts to the peer gauges.
+///
+/// Only `PeerState::publish_gauges` calls this. It keeps track of what has been
+/// published already, which separate reads before and after a change cannot.
+pub(crate) fn record_peer_count_change(
+    before: crate::peer_state::PeerStats,
+    after: crate::peer_state::PeerStats,
+) {
+    let diff = |before: usize, after: usize| after as f64 - before as f64;
+    let total = diff(before.total(), after.total());
+    gauge!("plumtree_eager_peers").increment(diff(before.eager_count, after.eager_count));
+    gauge!("plumtree_lazy_peers").increment(diff(before.lazy_count, after.lazy_count));
+    gauge!("plumtree_peer_count").increment(total);
+    gauge!("plumtree_peers_healthy").increment(total);
+}
+
 /// Update pending grafts gauge.
 pub fn set_pending_grafts(count: usize) {
     gauge!("plumtree_pending_grafts").set(count as f64);

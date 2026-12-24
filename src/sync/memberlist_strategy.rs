@@ -114,17 +114,22 @@ where
 
     async fn local_state(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(48);
+        let now = current_time_ms();
+        let window_ms = self.sync_window.as_millis() as u64;
 
-        // Root hash (32 bytes)
-        let root_hash = self.sync_handler.root_hash();
+        // Root hash (32 bytes), over the window the follow-up exchange covers.
+        // An all-history hash would differ forever once older history diverges,
+        // because no exchange can repair it.
+        let root_hash = self
+            .sync_handler
+            .root_hash_in_window(now.saturating_sub(window_ms), now);
         buf.put_slice(&root_hash);
 
         // Current timestamp (8 bytes)
-        let now = current_time_ms();
         buf.put_u64(now);
 
         // Sync window in ms (8 bytes)
-        buf.put_u64(self.sync_window.as_millis() as u64);
+        buf.put_u64(window_ms);
 
         buf.freeze()
     }
@@ -140,13 +145,17 @@ where
 
         // Parse remote state
         let remote_hash: [u8; 32] = buf[0..32].try_into().unwrap();
-        let _remote_time = (&buf[32..40]).get_u64();
-        let _window_ms = (&buf[40..48]).get_u64();
+        let remote_time = (&buf[32..40]).get_u64();
+        let window_ms = (&buf[40..48]).get_u64();
 
-        // Compare with local hash
-        let local_hash = self.sync_handler.root_hash();
+        // Hash the same window the peer hashed.
+        let local_hash = self
+            .sync_handler
+            .root_hash_in_window(remote_time.saturating_sub(window_ms), remote_time);
 
-        if remote_hash != local_hash {
+        // Without the `sync` feature both hashes are always zero, so equality
+        // means nothing; ask for the exchange, which compares IDs instead.
+        if remote_hash != local_hash || !self.sync_handler.is_functional() {
             tracing::debug!(
                 local = ?&local_hash[..8],
                 remote = ?&remote_hash[..8],
@@ -190,7 +199,14 @@ where
         from: I,
         message: SyncMessage,
     ) -> SyncResult<Vec<SyncMessage>> {
-        handle_sync_message_common(&self.sync_handler, from, message, self.sync_window).await
+        handle_sync_message_common(
+            &self.sync_handler,
+            from,
+            message,
+            self.sync_window,
+            super::handler::MAX_SYNC_IDS_PER_RESPONSE,
+        )
+        .await
     }
 
     fn is_enabled(&self) -> bool {
@@ -223,12 +239,13 @@ where
 ///
 /// `sync_window` bounds the time range a sync round covers; it is used to scope
 /// the root-hash comparison to the same set of messages the exchange can
-/// actually transfer.
+/// actually transfer. `page_size` bounds the message IDs in one response.
 pub(crate) async fn handle_sync_message_common<I, S>(
     sync_handler: &SyncHandler<S>,
     from: I,
     message: SyncMessage,
     sync_window: Duration,
+    page_size: usize,
 ) -> SyncResult<Vec<SyncMessage>>
 where
     I: Clone + std::fmt::Debug + Send + Sync,
@@ -242,15 +259,18 @@ where
         } => {
             tracing::debug!(?from, "handling sync request");
 
-            let response = sync_handler
-                .handle_sync_request(root_hash, (time_start, time_end))
+            let responses = sync_handler
+                .answer_sync_request(root_hash, (time_start, time_end), page_size)
                 .await;
 
-            Ok(vec![SyncMessage::Response {
-                matches: response.matches,
-                message_ids: SmallVec::from_vec(response.message_ids),
-                has_more: response.has_more,
-            }])
+            Ok(responses
+                .into_iter()
+                .map(|response| SyncMessage::Response {
+                    matches: response.matches,
+                    message_ids: SmallVec::from_vec(response.message_ids),
+                    has_more: response.has_more,
+                })
+                .collect())
         }
 
         SyncMessage::Response {
@@ -271,8 +291,9 @@ where
             );
 
             // Remember where this page ended before the IDs are consumed.
-            // `get_range` walks time buckets in ascending order, so the last ID
-            // is the newest one this page covered.
+            // Messages are stored under their ID's timestamp, and the responder
+            // sends every ID of the last millisecond, so the next page starts
+            // right after it.
             let page_end = message_ids.iter().map(|id| id.timestamp()).max();
             let mut replies = Vec::new();
 
@@ -458,5 +479,115 @@ mod tests {
         } else {
             panic!("expected a single SyncResponse, got {:?}", replies);
         }
+    }
+
+    /// Divergence older than the sync window cannot be repaired by an exchange,
+    /// so it must not trigger one.
+    #[tokio::test]
+    async fn test_memberlist_strategy_ignores_history_outside_the_window() {
+        let (local, rx) = make_strategy().await;
+        let (remote, _remote_rx) = make_strategy().await;
+
+        // Only the local node holds a message from before the 90s window.
+        let old = MessageId::from_parts(current_time_ms() - 600_000, 0, 0);
+        local.record_message(old, b"old");
+        let shared = MessageId::new();
+        local.record_message(shared, b"shared");
+        remote.record_message(shared, b"shared");
+
+        let state = remote.local_state().await;
+        local.merge_remote_state(&state, || Some(42u64)).await;
+        assert!(rx.try_recv().is_err());
+
+        // A difference inside the window still does.
+        remote.record_message(MessageId::new(), b"new");
+        let state = remote.local_state().await;
+        local.merge_remote_state(&state, || Some(42u64)).await;
+        assert_eq!(rx.try_recv(), Ok(42));
+    }
+
+    /// The requester resumes after the newest timestamp it was sent, so an
+    /// answer has to contain every message of that millisecond.
+    #[tokio::test]
+    async fn test_answer_never_ends_within_a_millisecond() {
+        use crate::storage::StoredMessage;
+
+        let store = Arc::new(MemoryStore::new(1000));
+        let handler = Arc::new(SyncHandler::new(store.clone()));
+        let insert = |ts: u64, count: u64| {
+            let store = store.clone();
+            async move {
+                for i in 0..count {
+                    let id = MessageId::from_parts(ts, i, 0);
+                    let msg = StoredMessage::with_timestamp(id, 0, Bytes::new(), ts);
+                    store.insert(&msg).await.unwrap();
+                }
+            }
+        };
+        // Sizes of the responses, whether each has more, and the newest ID.
+        let ask = |start: u64, page_size: usize| {
+            let handler = handler.clone();
+            async move {
+                let request = SyncMessage::Request {
+                    root_hash: [1u8; 32],
+                    time_start: start,
+                    time_end: 1000,
+                };
+                let replies = handle_sync_message_common(
+                    &handler,
+                    1u64,
+                    request,
+                    Duration::from_secs(90),
+                    page_size,
+                )
+                .await
+                .unwrap();
+                replies
+                    .into_iter()
+                    .map(|reply| match reply {
+                        SyncMessage::Response {
+                            message_ids,
+                            has_more,
+                            ..
+                        } => (message_ids.len(), has_more),
+                        other => panic!("expected a response, got {:?}", other),
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        insert(10, 5).await;
+        insert(20, 250).await;
+        insert(30, 3).await;
+
+        // 5 + 250 IDs up to the end of millisecond 20, then millisecond 30.
+        assert_eq!(ask(0, 100).await, [(100, false), (100, false), (55, true)]);
+        assert_eq!(ask(21, 100).await, [(3, false)]);
+
+        // Small pages: the wire limit is not the only one that has to hold.
+        assert_eq!(ask(0, 2).await, [(2, false), (2, false), (1, true)]);
+        assert_eq!(ask(30, 2).await, [(2, false), (1, false)]);
+
+        // Nothing in range is still one answer.
+        assert_eq!(ask(40, 100).await, [(0, false)]);
+    }
+}
+
+#[cfg(all(test, not(feature = "sync")))]
+mod tests_without_sync {
+    use super::*;
+    use crate::storage::MemoryStore;
+
+    /// Every root hash is zero in this build, so matching hashes must not be
+    /// taken for matching contents.
+    #[tokio::test]
+    async fn test_equal_stub_hashes_still_request_an_exchange() {
+        let handler = Arc::new(SyncHandler::new(Arc::new(MemoryStore::new(10))));
+        let (tx, rx) = async_channel::bounded(1);
+        let strategy = MemberlistSyncStrategy::new(handler, Duration::from_secs(90), tx);
+
+        let state = strategy.local_state().await;
+        strategy.merge_remote_state(&state, || Some(42u64)).await;
+        assert_eq!(rx.try_recv(), Ok(42));
     }
 }

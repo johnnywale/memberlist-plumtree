@@ -22,6 +22,8 @@ pub struct StaticDiscoveryConfig<I> {
     pub seeds: Vec<(I, SocketAddr)>,
     /// Interval for probing seeds.
     ///
+    /// Zero disables probing.
+    ///
     /// Default: 30s
     pub probe_interval: Duration,
     /// Timeout applied to each reachability probe.
@@ -326,6 +328,11 @@ where
             }
         }
 
+        // Probing is disabled
+        if probe_interval.is_zero() {
+            return;
+        }
+
         // Probe loop
         let mut interval = tokio::time::interval(probe_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -379,7 +386,10 @@ where
                     {
                         return;
                     }
-                } else if !is_reachable && was_known {
+                } else if !is_reachable && known.get(id) != Some(&false) {
+                    // Also for a seed that was not announced here before:
+                    // `initial_peers` lists every seed, so consumers already
+                    // count on it.
                     known.insert(id.clone(), false);
                     if tx
                         .send(DiscoveryEvent::PeerLost { id: id.clone() })
@@ -487,6 +497,54 @@ mod tests {
         assert!(result.is_err(), "should timeout with no immediate events");
 
         handle.stop();
+    }
+
+    /// `initial_peers` hands out every seed up front, so one that turns out to be
+    /// unreachable has to be reported even if it was never announced.
+    #[tokio::test]
+    #[cfg(feature = "tokio")]
+    async fn test_unreachable_seed_is_reported_without_emit_on_start() {
+        let config = StaticDiscoveryConfig::new()
+            .with_seed(1u64, "127.0.0.1:9001".parse().unwrap())
+            .with_emit_on_start(false)
+            .with_probe_interval(Duration::from_millis(10));
+        let discovery =
+            StaticDiscovery::new(config).with_reachability_probe(Arc::new(|_, _| false));
+        assert_eq!(discovery.initial_peers().len(), 1);
+
+        let (rx, handle) = discovery.start().await;
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the seed is reported")
+            .unwrap();
+        assert_eq!(event, DiscoveryEvent::PeerLost { id: 1 });
+
+        // Once is enough.
+        let again = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+        assert!(again.is_err());
+        handle.stop();
+    }
+
+    /// Zero turns probing off. A timer with that period would panic.
+    #[tokio::test]
+    #[cfg(feature = "tokio")]
+    async fn test_zero_probe_interval_disables_probing() {
+        let (tx, rx) = async_channel::bounded(16);
+        let params = DiscoveryLoopParams {
+            seeds: vec![(1u64, "127.0.0.1:9001".parse().unwrap())],
+            probe_interval: Duration::ZERO,
+            probe_timeout: Duration::from_secs(1),
+            initial_delay: Duration::ZERO,
+            emit_on_start: true,
+            probe: None,
+        };
+        let running = Arc::new(AtomicBool::new(true));
+        StaticDiscovery::run_discovery_loop(tx, running, params).await;
+        assert!(matches!(
+            rx.recv().await,
+            Ok(DiscoveryEvent::PeerDiscovered { id: 1, .. })
+        ));
+        assert!(rx.recv().await.is_err(), "no probing, no more events");
     }
 
     #[test]

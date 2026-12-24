@@ -108,6 +108,9 @@ struct StatsInner {
 struct PooledConnection {
     /// The QUIC connection.
     connection: Connection,
+    /// The address that was dialed. Not the connection's remote address, which
+    /// quinn may report in another form (IPv4-mapped).
+    addr: SocketAddr,
     /// Semaphore permit - released automatically on drop.
     /// This ensures we never leak permits regardless of how the connection is removed.
     _permit: SemaphorePermitArc,
@@ -121,10 +124,11 @@ struct PooledConnection {
 }
 
 impl PooledConnection {
-    fn new(connection: Connection, permit: SemaphorePermitArc) -> Self {
+    fn new(connection: Connection, addr: SocketAddr, permit: SemaphorePermitArc) -> Self {
         let now = Instant::now();
         Self {
             connection,
+            addr,
             _permit: permit,
             established_at: now,
             last_used: now,
@@ -255,7 +259,12 @@ pub struct ConnectionManager<I> {
     /// Pooled connections indexed by peer ID.
     connections: RwLock<HashMap<I, PooledConnection>>,
     /// LRU index for O(log N) eviction of oldest connections.
-    lru: RwLock<LruIndex<I>>,
+    ///
+    /// Only updated while holding the `connections` lock, so that it lists
+    /// exactly the pooled connections: a read lock is enough to touch an entry
+    /// that is pooled, anything else needs the write lock. A synchronous lock, so
+    /// taking it never awaits with `connections` held.
+    lru: SyncMutex<LruIndex<I>>,
     /// Pending connections being established (prevents thundering herd).
     /// Uses synchronous mutex to enable panic-safe cleanup via Drop guards.
     pending: SyncMutex<HashMap<I, PendingConnection>>,
@@ -281,7 +290,7 @@ where
             endpoint,
             client_config,
             connections: RwLock::new(HashMap::new()),
-            lru: RwLock::new(LruIndex::new()),
+            lru: SyncMutex::new(LruIndex::new()),
             pending: SyncMutex::new(HashMap::new()),
             connection_semaphore: Arc::new(Semaphore::new(max_connections)),
             config,
@@ -337,7 +346,13 @@ where
         {
             let connections = self.connections.read().await;
             if let Some(pooled) = connections.get(peer) {
-                if pooled.is_usable() {
+                // A connection to an address the peer has left may look alive
+                // until its idle timeout, and swallows everything until then.
+                if pooled.is_usable() && pooled.addr == addr {
+                    // Handed out for a send, so it is in use from now on, not
+                    // only once the send completes. Sends to other peers run at
+                    // the same time and may have to evict the idlest connection.
+                    self.lru.lock().touch(peer, Instant::now());
                     return Ok(ConnectionResult {
                         connection: pooled.connection.clone(),
                         newly_connected: false,
@@ -519,16 +534,19 @@ where
                     // Store the connection with its permit (RAII)
                     // The permit is moved into PooledConnection and will be automatically
                     // released when the connection is dropped (removed, evicted, or on panic)
-                    let now = Instant::now();
+                    //
+                    // The LRU index is updated under the same lock, so the two
+                    // can never disagree about what is pooled.
                     {
                         let mut connections = self.connections.write().await;
-                        let pooled = PooledConnection::new(connection.clone(), permit);
-                        connections.insert(peer.clone(), pooled);
-                    }
-                    // Update LRU index
-                    {
-                        let mut lru = self.lru.write().await;
-                        lru.touch(&peer, now);
+                        let pooled = PooledConnection::new(connection.clone(), addr, permit);
+                        if let Some(replaced) = connections.insert(peer.clone(), pooled) {
+                            replaced.connection.close(0u32.into(), b"replaced");
+                            self.stats
+                                .connections_closed
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        self.lru.lock().touch(&peer, Instant::now());
                     }
                     self.stats
                         .connections_established
@@ -695,17 +713,15 @@ where
         self.stats.messages_sent.fetch_add(1, Ordering::Relaxed);
         self.stats.bytes_sent.fetch_add(data_len, Ordering::Relaxed);
 
-        let now = Instant::now();
+        // Update the LRU index while still holding the pool lock, and only for a
+        // connection that is still pooled. An entry for one removed during the
+        // send would never go away, and eviction would keep picking it.
         {
             let mut connections = self.connections.write().await;
             if let Some(pooled) = connections.get_mut(peer) {
                 pooled.touch();
+                self.lru.lock().touch(peer, Instant::now());
             }
-        }
-        // Update LRU index
-        {
-            let mut lru = self.lru.write().await;
-            lru.touch(peer, now);
         }
 
         Ok(SendResult {
@@ -716,72 +732,50 @@ where
 
     /// Remove a connection to a peer.
     pub async fn remove(&self, peer: &I) -> bool {
-        let removed = {
-            let mut connections = self.connections.write().await;
-            if let Some(pooled) = connections.remove(peer) {
-                pooled.connection.close(0u32.into(), b"removed");
-                self.stats
-                    .connections_closed
-                    .fetch_add(1, Ordering::Relaxed);
-                true
-            } else {
-                false
-            }
-        };
-        if removed {
-            let mut lru = self.lru.write().await;
-            lru.remove(peer);
+        let mut connections = self.connections.write().await;
+        self.lru.lock().remove(peer);
+        if let Some(pooled) = connections.remove(peer) {
+            pooled.connection.close(0u32.into(), b"removed");
+            self.stats
+                .connections_closed
+                .fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
         }
-        removed
     }
 
     /// Evict the most idle (least recently used) connection.
     ///
     /// Uses the LRU index for O(log N) lookup instead of scanning all connections.
     async fn evict_idle(&self) {
-        // Find the oldest connection using LRU index (O(log N))
-        let oldest_peer = {
-            let lru = self.lru.read().await;
-            lru.oldest()
-        };
+        let mut connections = self.connections.write().await;
+        let mut lru = self.lru.lock();
 
-        if let Some(peer_id) = oldest_peer {
-            // Remove from connections
-            let removed = {
-                let mut connections = self.connections.write().await;
-                if let Some(pooled) = connections.remove(&peer_id) {
-                    pooled.connection.close(0u32.into(), b"evicted");
-                    self.stats
-                        .connections_closed
-                        .fetch_add(1, Ordering::Relaxed);
-                    true
-                } else {
-                    false
-                }
-            };
-            // Remove from LRU index
-            if removed {
-                let mut lru = self.lru.write().await;
-                lru.remove(&peer_id);
+        // Find the oldest connection using LRU index (O(log N)). Every entry
+        // looked at leaves the index, so one without a pooled connection cannot
+        // block eviction.
+        while let Some(peer_id) = lru.oldest() {
+            lru.remove(&peer_id);
+            if let Some(pooled) = connections.remove(&peer_id) {
+                pooled.connection.close(0u32.into(), b"evicted");
+                self.stats
+                    .connections_closed
+                    .fetch_add(1, Ordering::Relaxed);
+                break;
             }
         }
     }
 
     /// Close all connections.
     pub async fn close_all(&self) {
-        {
-            let mut connections = self.connections.write().await;
-            for (_, pooled) in connections.drain() {
-                pooled.connection.close(0u32.into(), b"shutdown");
-                self.stats
-                    .connections_closed
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        // Clear LRU index
-        {
-            let mut lru = self.lru.write().await;
-            *lru = LruIndex::new();
+        let mut connections = self.connections.write().await;
+        *self.lru.lock() = LruIndex::new();
+        for (_, pooled) in connections.drain() {
+            pooled.connection.close(0u32.into(), b"shutdown");
+            self.stats
+                .connections_closed
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -830,7 +824,7 @@ where
         let mut count = 0;
         if !stale.is_empty() {
             let mut connections = self.connections.write().await;
-            let mut lru = self.lru.write().await;
+            let mut lru = self.lru.lock();
 
             for peer_id in &stale {
                 // Re-check under the write lock. The staleness decision above
@@ -914,5 +908,81 @@ mod tests {
         assert_eq!(stats.connection_errors, 0);
         assert_eq!(stats.messages_sent, 0);
         assert_eq!(stats.bytes_sent, 0);
+    }
+
+    /// A manager with a pool of the given size, and servers it can connect to.
+    async fn manager_with_servers(
+        max_connections: usize,
+        server_count: usize,
+    ) -> (ConnectionManager<u64>, Vec<Endpoint>) {
+        use super::super::tls;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut config = QuicConfig::insecure_dev();
+        config.connection.max_connections = max_connections;
+        config.connection.acquire_timeout = Duration::from_millis(500);
+
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut servers = Vec::new();
+        for _ in 0..server_count {
+            let server_config = tls::server_config_async_full(&config.tls, None, Some(&config))
+                .await
+                .unwrap();
+            let endpoint = Endpoint::server(server_config, any).unwrap();
+            let acceptor = endpoint.clone();
+            tokio::spawn(async move {
+                let mut accepted = Vec::new();
+                while let Some(incoming) = acceptor.accept().await {
+                    accepted.push(incoming.await);
+                }
+            });
+            servers.push(endpoint);
+        }
+
+        let client_config = tls::client_config_full(&config.tls, false, Some(&config)).unwrap();
+        let manager = ConnectionManager::new(Endpoint::client(any).unwrap(), client_config, config);
+        (manager, servers)
+    }
+
+    /// Eviction must get past an index entry that has no pooled connection.
+    /// Stopping there would leave the pool full for good.
+    #[tokio::test]
+    async fn test_eviction_skips_entries_without_a_connection() {
+        let (manager, servers) = manager_with_servers(1, 2).await;
+
+        // An older entry than anything in the pool.
+        manager.lru.lock().touch(&99, Instant::now());
+
+        manager
+            .get_or_connect(&1, servers[0].local_addr().unwrap())
+            .await
+            .unwrap();
+        manager
+            .get_or_connect(&2, servers[1].local_addr().unwrap())
+            .await
+            .expect("the pooled connection is evicted to make room");
+        assert!(!manager.has_connection(&1).await);
+        assert!(manager.has_connection(&2).await);
+    }
+
+    /// Sends to different peers run at the same time. Making room for one must
+    /// not close the connection another one has just started to use.
+    #[tokio::test]
+    async fn test_eviction_spares_a_connection_in_use() {
+        let (manager, servers) = manager_with_servers(2, 3).await;
+        let connect = |peer: u64| {
+            let addr = servers[peer as usize - 1].local_addr().unwrap();
+            let manager = &manager;
+            async move { manager.get_or_connect(&peer, addr).await.unwrap() }
+        };
+
+        connect(1).await;
+        connect(2).await;
+        // A send to peer 1 begins and is still running when peer 3 is dialed.
+        connect(1).await;
+        connect(3).await;
+
+        assert!(manager.has_connection(&1).await);
+        assert!(!manager.has_connection(&2).await);
     }
 }
