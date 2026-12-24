@@ -42,12 +42,17 @@ use tokio::task::JoinHandle;
 
 #[cfg(feature = "quic")]
 use crate::{
+    discovery::{DiscoveryEvent, DiscoveryHandle},
     transport::quic::{
         CleanupTaskHandle, ConnectionEvent, IncomingConfig, IncomingHandle, MapPeerResolver,
         QuicError, QuicStats, QuicTransport,
     },
     IdCodec, MessageId, PlumtreeDelegate, PlumtreeDiscovery, Result,
 };
+
+/// How often the RTT of each open connection is recorded for peer scoring.
+#[cfg(feature = "quic")]
+const RTT_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Configuration for a standalone Plumtree stack.
 ///
@@ -272,10 +277,15 @@ where
     /// Handle for cleanup task.
     cleanup_handle: Option<CleanupTaskHandle>,
 
+    /// Handle for the running peer discovery.
+    discovery_handle: Option<Box<dyn DiscoveryHandle>>,
+
     /// Background task handles.
     runner_handle: Option<JoinHandle<()>>,
     incoming_processor_handle: Option<JoinHandle<()>>,
     quic_forwarder_handle: Option<JoinHandle<()>>,
+    discovery_events_handle: Option<JoinHandle<()>>,
+    rtt_recorder_handle: Option<JoinHandle<()>>,
 
     /// Connection event receiver (optional).
     event_rx: Option<async_channel::Receiver<ConnectionEvent<I>>>,
@@ -300,6 +310,7 @@ where
     /// - PlumtreeDiscovery with the configured settings
     /// - Background tasks for message processing
     /// - Incoming connection acceptor
+    /// - Peer discovery, whose events add and remove peers
     ///
     /// # Errors
     ///
@@ -344,9 +355,18 @@ where
         // 3. Subscribe to connection events
         let (event_rx, transport) = transport.subscribe_events(256);
 
-        // 4. Start incoming acceptor
+        // 4. Start incoming acceptor. It has to take the largest frame that a
+        // peer with the same Plumtree configuration sends. The default is the
+        // least: IHave and sync messages list up to 100 IDs, however small the
+        // payloads are.
+        let incoming_config = IncomingConfig::default();
+        let max_frame_size = self
+            .plumtree
+            .max_message_size
+            .saturating_add(crate::ENVELOPE_OVERHEAD)
+            .max(incoming_config.max_message_size);
         let (incoming_rx, incoming_handle) =
-            transport.start_incoming::<I>(IncomingConfig::default());
+            transport.start_incoming::<I>(incoming_config.with_max_message_size(max_frame_size));
 
         // 5. Start cleanup task
         let cleanup_handle = transport.spawn_cleanup_task_default();
@@ -388,15 +408,60 @@ where
             pm_incoming.run_incoming_processor().await;
         });
 
+        // 11. Follow discovery: peers found or lost after startup join or leave
+        // the topology.
+        let (discovery_rx, discovery_handle) = self.discovery.start().await;
+        let pm_discovery = pm.clone();
+        let resolver_discovery = resolver.clone();
+        let local_id = self.local_id.clone();
+        let discovery_events_handle = tokio::spawn(async move {
+            while let Ok(event) = discovery_rx.recv().await {
+                match event {
+                    DiscoveryEvent::PeerDiscovered { id, addr } if id != local_id => {
+                        resolver_discovery.add_peer(id.clone(), addr);
+                        pm_discovery.add_peer(id);
+                    }
+                    // Discovery backends commonly list this node as well.
+                    DiscoveryEvent::PeerDiscovered { .. } => {}
+                    DiscoveryEvent::PeerLost { id } => {
+                        pm_discovery.remove_peer(&id);
+                        resolver_discovery.remove_peer(&id);
+                    }
+                }
+            }
+        });
+
+        // 12. Feed connection RTTs to peer scoring, which topology repair uses
+        // to choose the peers it promotes.
+        let rtt_recorder_handle = self.quic.plumtree.record_rtt.then(|| {
+            let pm = pm.clone();
+            let transport = transport.clone();
+            tokio::spawn(async move {
+                while !pm.is_shutdown() {
+                    for peer in pm.peers().all_peers() {
+                        if let Some(rtt) = transport.get_rtt(&peer).await {
+                            pm.plumtree().record_peer_rtt(&peer, rtt);
+                        }
+                    }
+                    pm.plumtree()
+                        .sleep_until_shutdown(RTT_SAMPLE_INTERVAL)
+                        .await;
+                }
+            })
+        });
+
         Ok(PlumtreeStack {
             pm,
             transport,
             resolver,
             incoming_handle: Some(incoming_handle),
             cleanup_handle: Some(cleanup_handle),
+            discovery_handle: Some(Box::new(discovery_handle)),
             runner_handle: Some(runner_handle),
             incoming_processor_handle: Some(incoming_processor_handle),
             quic_forwarder_handle: Some(quic_forwarder_handle),
+            discovery_events_handle: Some(discovery_events_handle),
+            rtt_recorder_handle,
             event_rx: Some(event_rx),
             local_id: self.local_id,
             bind_addr: self.bind_addr,
@@ -513,6 +578,17 @@ where
     pub async fn shutdown(mut self) {
         // Shutdown Plumtree first to stop generating new messages
         self.pm.shutdown();
+
+        // Stop following discovery
+        if let Some(h) = self.discovery_handle.take() {
+            h.stop();
+        }
+        if let Some(h) = self.discovery_events_handle.take() {
+            h.abort();
+        }
+        if let Some(h) = self.rtt_recorder_handle.take() {
+            h.abort();
+        }
 
         // Stop background tasks
         if let Some(h) = self.runner_handle.take() {

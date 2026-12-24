@@ -269,6 +269,11 @@ impl MessageStore for SledStore {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<MessageId>, bool), Box<dyn Error + Send + Sync>> {
+        // An inverted range holds nothing (matches `MemoryStore`).
+        if start > end {
+            return Ok((Vec::new(), false));
+        }
+
         let by_time = self.by_time.clone();
 
         self.blocking(move || {

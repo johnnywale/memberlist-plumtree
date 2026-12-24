@@ -4,9 +4,10 @@
 //! eager/lazy push mechanisms for efficient O(n) broadcast.
 
 use async_channel::{Receiver, Sender};
-use async_lock::{Mutex as AsyncMutex, RwLock};
+use async_lock::RwLock;
 use bytes::Bytes;
 use futures_timer::Delay;
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::{
     collections::HashMap,
@@ -28,7 +29,7 @@ use crate::{
     health::{HealthReport, HealthReportBuilder},
     message::{MessageCache, MessageId, PlumtreeMessage},
     peer_scoring::{PeerScoring, ScoringConfig},
-    peer_state::SharedPeerState,
+    peer_state::{RebalanceResult, SharedPeerState},
     priority::PriorityQueue,
     rate_limiter::RateLimiter,
     scheduler::{GraftTimer, IHaveScheduler, PendingIHave},
@@ -461,7 +462,7 @@ struct PlumtreeInner<I, D> {
     shutdown_notify: event_listener::Event,
 
     /// Priority queue for outgoing messages.
-    outgoing_queue: Arc<AsyncMutex<PriorityQueue<OutgoingMessage<I>>>>,
+    outgoing_queue: Arc<Mutex<PriorityQueue<OutgoingMessage<I>>>>,
 
     /// Notification channel to wake up the receiver when messages are available.
     outgoing_notify: Sender<()>,
@@ -485,53 +486,55 @@ struct PlumtreeInner<I, D> {
 }
 
 impl<I: Clone, D> PlumtreeInner<I, D> {
-    /// Enqueue an outgoing message with priority.
-    ///
-    /// Returns `true` if the message was enqueued, `false` if the queue was full.
-    async fn enqueue_message(&self, msg: OutgoingMessage<I>) -> bool {
-        let priority = msg.priority;
-        let mut queue = self.outgoing_queue.lock().await;
-
-        if queue.push(msg, priority).is_ok() {
-            // Record metrics
-            #[cfg(feature = "metrics")]
-            crate::metrics::record_priority_enqueue(priority);
-
-            // Notify the receiver (non-blocking, ignore if already notified)
-            let _ = self.outgoing_notify.try_send(());
-            true
-        } else {
-            // Queue full, message dropped
-            #[cfg(feature = "metrics")]
-            crate::metrics::record_priority_drop(priority);
-
-            trace!(?priority, "outgoing priority queue full, message dropped");
-            false
-        }
+    /// Enqueue an outgoing message with priority, see [`enqueue_outgoing`].
+    fn enqueue_message(&self, msg: OutgoingMessage<I>) -> bool {
+        enqueue_outgoing(&self.outgoing_queue, &self.outgoing_notify, msg)
     }
+}
 
-    /// Try to enqueue an outgoing message without blocking on the lock.
-    ///
-    /// Returns `true` if enqueued, `false` if lock contention or queue full.
-    fn try_enqueue_message(&self, msg: OutgoingMessage<I>) -> bool {
-        let priority = msg.priority;
+/// Enqueue an outgoing message with priority.
+///
+/// Never waits for queue space: returns `true` if the message was enqueued,
+/// `false` if the queue for its priority was full. The lock is only ever held
+/// for a single push or pop, so contention is not a reason to drop.
+fn enqueue_outgoing<I>(
+    queue: &Mutex<PriorityQueue<OutgoingMessage<I>>>,
+    notify: &Sender<()>,
+    msg: OutgoingMessage<I>,
+) -> bool {
+    let priority = msg.priority;
+    let queued = queue.lock().push(msg, priority).is_ok();
 
-        if let Some(mut queue) = self.outgoing_queue.try_lock() {
-            if queue.push(msg, priority).is_ok() {
-                #[cfg(feature = "metrics")]
-                crate::metrics::record_priority_enqueue(priority);
+    if queued {
+        // Record metrics
+        #[cfg(feature = "metrics")]
+        crate::metrics::record_priority_enqueue(priority);
 
-                let _ = self.outgoing_notify.try_send(());
-                true
-            } else {
-                #[cfg(feature = "metrics")]
-                crate::metrics::record_priority_drop(priority);
-                false
-            }
-        } else {
-            false
-        }
+        // Notify the receiver (non-blocking, ignore if already notified)
+        let _ = notify.try_send(());
+    } else {
+        // Queue full, message dropped
+        #[cfg(feature = "metrics")]
+        crate::metrics::record_priority_drop(priority);
+
+        trace!(?priority, "outgoing priority queue full, message dropped");
     }
+    queued
+}
+
+/// The message that makes `peer` treat its edge to us as eager.
+///
+/// Graft is the wire message for that. There is no message to recover here, so
+/// the ID is the all-zero sentinel: the receiver promotes us, finds nothing in
+/// its cache for that ID, and logs a miss without sending a payload.
+fn eager_edge_notice<I>(peer: I) -> OutgoingMessage<I> {
+    OutgoingMessage::unicast(
+        peer,
+        PlumtreeMessage::Graft {
+            message_id: GRAFT_TOPOLOGY_ONLY,
+            round: 0,
+        },
+    )
 }
 
 /// Entry for tracking seen messages and their delivery parent.
@@ -679,7 +682,7 @@ where
 
         // Create priority queue for outgoing messages
         let priority_config = config.priority.clone();
-        let outgoing_queue = Arc::new(AsyncMutex::new(PriorityQueue::new(priority_config)));
+        let outgoing_queue = Arc::new(Mutex::new(PriorityQueue::new(priority_config)));
 
         // Notification channel to wake up the receiver
         let (outgoing_notify, outgoing_notify_rx) = async_channel::bounded(1);
@@ -709,6 +712,25 @@ where
         }
 
         let peers = Arc::new(peer_builder.build());
+
+        // Memberlist's event delegate shares the peer state but has no way to
+        // send, so it announces role changes through here. The sender is weak:
+        // the delegate may outlive this instance, and must not keep the
+        // outgoing channel open then.
+        let role_queue = outgoing_queue.clone();
+        let role_notify = outgoing_notify.downgrade();
+        peers.set_role_change_notifier(move |changes| {
+            let Some(notify) = role_notify.upgrade() else {
+                return;
+            };
+            for peer in &changes.promoted {
+                enqueue_outgoing(&role_queue, &notify, eager_edge_notice(peer.clone()));
+            }
+            for peer in &changes.demoted {
+                let prune = OutgoingMessage::unicast(peer.clone(), PlumtreeMessage::Prune);
+                enqueue_outgoing(&role_queue, &notify, prune);
+            }
+        });
 
         let inner = Arc::new(PlumtreeInner {
             peers,
@@ -867,7 +889,9 @@ where
                 total_peers,
                 peer_stats.eager_count,
                 peer_stats.lazy_count,
-                self.inner.config.eager_fanout,
+                self.inner
+                    .peers
+                    .capped_eager_target(self.inner.config.eager_fanout),
             )
             .grafts(pending_grafts, successful_grafts, failed_grafts)
             .cache(
@@ -896,55 +920,20 @@ where
             return AddPeerResult::AlreadyExists;
         }
 
-        // Capture state before add (for accurate delta tracking)
-        #[cfg(feature = "metrics")]
-        let stats_before = self.inner.peers.stats();
-
-        let result = self.inner.peers.add_peer_auto(
+        let (result, changes) = self.inner.peers.add_peer_tracked(
             peer,
             self.inner.config.max_peers,
             self.inner.config.eager_fanout,
+            true,
         );
+        self.announce_role_changes(&changes);
 
-        // Record metrics based on actual state change (handles internal rebalancing)
         #[cfg(feature = "metrics")]
-        match &result {
-            AddPeerResult::AddedEager
-            | AddPeerResult::AddedLazy
-            | AddPeerResult::AddedAfterEviction => {
-                let stats_after = self.inner.peers.stats();
-
-                // Track total peer change
-                let total_before = stats_before.eager_count + stats_before.lazy_count;
-                let total_after = stats_after.eager_count + stats_after.lazy_count;
-                if total_after > total_before {
-                    crate::metrics::record_peer_added();
-                    crate::metrics::inc_total_peers();
-                    crate::metrics::inc_peers_healthy();
-                }
-
-                // Track eager/lazy changes (including rebalancing effects)
-                if stats_after.eager_count > stats_before.eager_count {
-                    for _ in 0..(stats_after.eager_count - stats_before.eager_count) {
-                        crate::metrics::inc_eager_peers();
-                    }
-                } else if stats_before.eager_count > stats_after.eager_count {
-                    for _ in 0..(stats_before.eager_count - stats_after.eager_count) {
-                        crate::metrics::dec_eager_peers();
-                    }
-                }
-
-                if stats_after.lazy_count > stats_before.lazy_count {
-                    for _ in 0..(stats_after.lazy_count - stats_before.lazy_count) {
-                        crate::metrics::inc_lazy_peers();
-                    }
-                } else if stats_before.lazy_count > stats_after.lazy_count {
-                    for _ in 0..(stats_before.lazy_count - stats_after.lazy_count) {
-                        crate::metrics::dec_lazy_peers();
-                    }
-                }
+        {
+            if matches!(result, AddPeerResult::AddedEager | AddPeerResult::AddedLazy) {
+                crate::metrics::record_peer_added();
             }
-            _ => {}
+            self.inner.peers.publish_gauges();
         }
 
         result
@@ -962,22 +951,24 @@ where
         if peer != self.inner.local_id {
             // Use add_peer_auto with eager_fanout=0 to force lazy-only placement.
             // This performs the max_peers check atomically inside the PeerState lock.
-            let result = self.inner.peers.add_peer_auto(
-                peer.clone(),
+            let (_result, changes) = self.inner.peers.add_peer_tracked(
+                peer,
                 self.inner.config.max_peers,
                 0, // eager_fanout=0: always add as lazy
+                true,
             );
-
-            if !result.is_added() {
-                return;
-            }
+            self.announce_role_changes(&changes);
 
             #[cfg(feature = "metrics")]
             {
-                crate::metrics::record_peer_added();
-                crate::metrics::inc_total_peers();
-                crate::metrics::inc_lazy_peers();
-                crate::metrics::inc_peers_healthy();
+                use crate::peer_state::AddPeerResult;
+                if matches!(
+                    _result,
+                    AddPeerResult::AddedEager | AddPeerResult::AddedLazy
+                ) {
+                    crate::metrics::record_peer_added();
+                }
+                self.inner.peers.publish_gauges();
             }
         }
     }
@@ -988,10 +979,11 @@ where
     /// the scoring state (RTT, failure counts) to prevent memory leaks.
     pub fn remove_peer(&self, peer: &I) {
         #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
-        let removed = self
+        let (removed, changes) = self
             .inner
             .peers
-            .remove_peer_auto(peer, self.inner.config.eager_fanout);
+            .remove_peer_tracked(peer, self.inner.config.eager_fanout);
+        self.announce_role_changes(&changes);
 
         // Clean up scoring data to free memory for departed peers
         self.inner.peer_scoring.remove_peer(peer);
@@ -1001,23 +993,9 @@ where
         self.inner.graft_rate_limiter.remove(peer);
 
         #[cfg(feature = "metrics")]
-        {
-            use crate::peer_state::RemovePeerResult;
-            match removed {
-                RemovePeerResult::RemovedEager => {
-                    crate::metrics::record_peer_removed();
-                    crate::metrics::dec_total_peers();
-                    crate::metrics::dec_eager_peers();
-                    crate::metrics::dec_peers_healthy();
-                }
-                RemovePeerResult::RemovedLazy => {
-                    crate::metrics::record_peer_removed();
-                    crate::metrics::dec_total_peers();
-                    crate::metrics::dec_lazy_peers();
-                    crate::metrics::dec_peers_healthy();
-                }
-                RemovePeerResult::NotFound => {}
-            }
+        if removed != crate::peer_state::RemovePeerResult::NotFound {
+            crate::metrics::record_peer_removed();
+            self.inner.peers.publish_gauges();
         }
     }
 
@@ -1104,11 +1082,12 @@ where
                 round,
                 payload: payload.clone(),
             };
-            // Use try_enqueue to avoid blocking under backpressure
+            // Never blocks: a full queue drops the message (backpressure)
             if !self
                 .inner
-                .try_enqueue_message(OutgoingMessage::unicast(peer, msg))
+                .enqueue_message(OutgoingMessage::unicast(peer.clone(), msg))
             {
+                self.announce_dropped_push(peer, msg_id, round);
                 dropped_count += 1;
                 trace!(
                     message_id = %msg_id,
@@ -1218,14 +1197,37 @@ where
         // Record message for adaptive batcher's throughput tracking
         self.inner.adaptive_batcher.record_message();
 
-        // Cancel any pending Graft timer for this message
-        // Returns true if a graft was actually sent and satisfied
-        // Note: graft_timer.message_received() internally records metrics (graft_success, latency)
-        if self.inner.graft_timer.message_received(&msg_id) {
-            // Record graft success for adaptive batcher to adjust batch sizes
-            self.inner.adaptive_batcher.record_graft_received();
-            self.inner.successful_grafts.fetch_add(1, Ordering::Relaxed);
-        }
+        // Decompress the payload before the ID is marked as seen: a copy that
+        // cannot be delivered must never make an intact one, possibly being
+        // handled at the same time, look like a duplicate. Known duplicates skip
+        // this, their payload is not needed.
+        //
+        // The output is capped at `max_message_size`: an incoming frame is
+        // untrusted input, and an uncapped inflate lets a peer turn a tiny
+        // frame into a multi-gigabyte allocation. A payload that fails to
+        // decompress (or refuses to fit) is dropped outright — delivering the
+        // still-compressed bytes to the application would hand it garbage it
+        // has no way to recognize as such, and forwarding it would spread the
+        // hostile frame across the tree.
+        let decompressed_payload = if self.inner.seen.contains(&msg_id).await {
+            None
+        } else {
+            match decompress_payload(&payload, self.inner.config.max_message_size) {
+                Ok(data) => Some(data),
+                Err(e) => {
+                    warn!(
+                        message_id = %msg_id,
+                        error = %e,
+                        payload_size,
+                        "dropping message: payload failed to decompress within limits"
+                    );
+                    #[cfg(feature = "metrics")]
+                    crate::metrics::record_decompress_failure();
+                    // Any Graft timer keeps running: this copy delivered nothing.
+                    return Ok(());
+                }
+            }
+        };
 
         // Check if already seen and track parent atomically (single shard lock)
         let (is_duplicate, receive_count, evicted) = self
@@ -1249,7 +1251,14 @@ where
             crate::metrics::record_seen_map_evictions(evicted);
         }
 
-        if is_duplicate {
+        // Without a payload the message was a duplicate a moment ago, and stays
+        // one even if its entry has expired since.
+        let new_payload = decompressed_payload.filter(|_| !is_duplicate);
+        let Some(decompressed_payload) = new_payload else {
+            // The message is here already; an IHave handled concurrently with
+            // its first delivery may have armed the timer all the same.
+            self.cancel_graft_timer(&msg_id);
+
             trace!(
                 message_id = %msg_id,
                 receive_count,
@@ -1271,12 +1280,10 @@ where
                         "pruning redundant path"
                     );
                     // Send Prune unicast to the duplicate sender
-                    self.inner
-                        .enqueue_message(OutgoingMessage::unicast(
-                            from.clone(),
-                            PlumtreeMessage::Prune,
-                        ))
-                        .await;
+                    self.inner.enqueue_message(OutgoingMessage::unicast(
+                        from.clone(),
+                        PlumtreeMessage::Prune,
+                    ));
                     self.inner.delegate.on_prune_sent(&from);
 
                     #[cfg(feature = "metrics")]
@@ -1289,14 +1296,13 @@ where
                         #[cfg(feature = "metrics")]
                         {
                             crate::metrics::record_peer_demotion();
-                            crate::metrics::dec_eager_peers();
-                            crate::metrics::inc_lazy_peers();
+                            self.inner.peers.publish_gauges();
                         }
                     }
                 }
             }
             return Ok(());
-        }
+        };
 
         // First time seeing this message (parent already tracked above)
         debug!(
@@ -1306,30 +1312,7 @@ where
             "delivering new message"
         );
 
-        // Decompress payload before delivering to application.
-        //
-        // The output is capped at `max_message_size`: an incoming frame is
-        // untrusted input, and an uncapped inflate lets a peer turn a tiny
-        // frame into a multi-gigabyte allocation. A payload that fails to
-        // decompress (or refuses to fit) is dropped outright — delivering the
-        // still-compressed bytes to the application would hand it garbage it
-        // has no way to recognize as such, and forwarding it would spread the
-        // hostile frame across the tree.
-        let decompressed_payload =
-            match decompress_payload(&payload, self.inner.config.max_message_size) {
-                Ok(data) => data,
-                Err(e) => {
-                    warn!(
-                        message_id = %msg_id,
-                        error = %e,
-                        payload_size,
-                        "dropping message: payload failed to decompress within limits"
-                    );
-                    #[cfg(feature = "metrics")]
-                    crate::metrics::record_decompress_failure();
-                    return Ok(());
-                }
-            };
+        self.cancel_graft_timer(&msg_id);
 
         // Cache the compressed payload for potential Graft requests. Done only
         // after the payload is known to be well-formed, so we never serve a
@@ -1362,11 +1345,12 @@ where
                 round: round.saturating_add(1),
                 payload: payload.clone(),
             };
-            // Use try_enqueue to avoid blocking under backpressure
+            // Never blocks: a full queue drops the message (backpressure)
             if !self
                 .inner
-                .try_enqueue_message(OutgoingMessage::unicast(peer, msg))
+                .enqueue_message(OutgoingMessage::unicast(peer.clone(), msg))
             {
+                self.announce_dropped_push(peer, msg_id, round.saturating_add(1));
                 dropped += 1;
             }
         }
@@ -1416,6 +1400,34 @@ where
         Ok(())
     }
 
+    /// Tell an eager peer about a message whose payload was dropped by a full queue.
+    ///
+    /// The periodic IHaves go to lazy peers only, so without this the peer may
+    /// never hear of the message. IHaves are small and have a queue of their own.
+    fn announce_dropped_push(&self, peer: I, message_id: MessageId, round: u32) {
+        let ihave = PlumtreeMessage::IHave {
+            message_ids: smallvec::smallvec![message_id],
+            round,
+        };
+        if !self
+            .inner
+            .enqueue_message(OutgoingMessage::unicast(peer, ihave))
+        {
+            debug!(%message_id, "could not announce a dropped eager push either");
+        }
+    }
+
+    /// Cancel the missed-message timer once a message has arrived.
+    fn cancel_graft_timer(&self, msg_id: &MessageId) {
+        // Returns true if a graft was actually sent and satisfied
+        // Note: graft_timer.message_received() internally records metrics (graft_success, latency)
+        if self.inner.graft_timer.message_received(msg_id) {
+            // Record graft success for adaptive batcher to adjust batch sizes
+            self.inner.adaptive_batcher.record_graft_received();
+            self.inner.successful_grafts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Handle an IHave message (lazy push announcement).
     async fn handle_ihave(
         &self,
@@ -1449,9 +1461,10 @@ where
                 // (`message_received`) in the common case, so a Graft is sent
                 // only when it is genuinely needed.
                 //
-                // The entry is idempotent: `expect_message_with_alternatives`
-                // ignores a message ID already pending, so repeated IHaves for
-                // the same message do not stack up grafts.
+                // Repeated IHaves for the same message do not stack up grafts:
+                // for a message ID already pending,
+                // `expect_message_with_alternatives` only notes that this peer
+                // has it too, so that a retry can ask it.
                 //
                 // Promotion to eager is likewise deferred to the point the
                 // graft actually fires, so a peer is only added to the eager set
@@ -1508,8 +1521,7 @@ where
             #[cfg(feature = "metrics")]
             {
                 crate::metrics::record_peer_promotion();
-                crate::metrics::inc_eager_peers();
-                crate::metrics::dec_lazy_peers();
+                self.inner.peers.publish_gauges();
             }
         } else if !self.inner.peers.is_eager(&from) {
             // Promotion was rejected (likely due to max_eager_peers limit)
@@ -1529,8 +1541,7 @@ where
                 payload: (*payload).clone(),
             };
             self.inner
-                .enqueue_message(OutgoingMessage::unicast(from, msg))
-                .await;
+                .enqueue_message(OutgoingMessage::unicast(from, msg));
         } else {
             debug!(message_id = %msg_id, "Graft request for unknown message");
         }
@@ -1548,8 +1559,7 @@ where
             #[cfg(feature = "metrics")]
             {
                 crate::metrics::record_peer_demotion();
-                crate::metrics::dec_eager_peers();
-                crate::metrics::inc_lazy_peers();
+                self.inner.peers.publish_gauges();
             }
         } else if self.inner.peers.is_ring_neighbor(&from) {
             // Prune is deliberately *not* honored for a protected ring
@@ -1622,6 +1632,11 @@ where
                 // approach that wakes immediately when new items are pushed.
                 let remaining = ihave_interval.saturating_sub(last_flush.elapsed());
                 let listen = notifier.listen();
+                // Shutdown wakes the listeners registered by then, so look again
+                // now that this one is.
+                if self.is_shutdown() {
+                    continue;
+                }
                 let delay = Delay::new(remaining);
                 futures::pin_mut!(listen, delay);
                 futures::future::select(listen, delay).await;
@@ -1665,10 +1680,10 @@ where
                 message_ids: message_ids.clone(),
                 round,
             };
-            // Use try_enqueue to avoid blocking under backpressure
+            // Never blocks: a full queue drops the message (backpressure)
             if !self
                 .inner
-                .try_enqueue_message(OutgoingMessage::unicast(peer, msg))
+                .enqueue_message(OutgoingMessage::unicast(peer, msg))
             {
                 ihave_dropped += 1;
             }
@@ -1705,7 +1720,6 @@ where
     pub async fn run_graft_timer(&self) {
         info!("Graft timer started");
         let check_interval = self.inner.config.graft_timeout / 2;
-        let mut interval = Delay::new(check_interval);
 
         loop {
             if self.inner.shutdown.load(Ordering::Acquire) {
@@ -1714,8 +1728,10 @@ where
             }
 
             // Wait for interval
-            (&mut interval).await;
-            interval.reset(check_interval);
+            self.sleep_until_shutdown(check_interval).await;
+            if self.is_shutdown() {
+                continue;
+            }
 
             // Check for expired Graft timers and failures
             let (expired, failed) = self.inner.graft_timer.get_expired_with_failures();
@@ -1752,6 +1768,24 @@ where
                     "sending Graft request"
                 );
 
+                // Graft - Critical priority for tree repair
+                //
+                // The queue has room for a limited number of Grafts, and more
+                // messages than that can go missing at once. The rest wait for
+                // their next turn.
+                if !self.inner.enqueue_message(OutgoingMessage::unicast(
+                    expired_graft.peer.clone(),
+                    PlumtreeMessage::Graft {
+                        message_id: expired_graft.message_id,
+                        round: expired_graft.round,
+                    },
+                )) {
+                    self.inner
+                        .graft_timer
+                        .graft_not_sent(&expired_graft.message_id);
+                    continue;
+                }
+
                 // Record retry metric if this is a retry attempt
                 #[cfg(feature = "metrics")]
                 if expired_graft.retry_count > 0 {
@@ -1769,21 +1803,9 @@ where
                     #[cfg(feature = "metrics")]
                     {
                         crate::metrics::record_peer_promotion();
-                        crate::metrics::inc_eager_peers();
-                        crate::metrics::dec_lazy_peers();
+                        self.inner.peers.publish_gauges();
                     }
                 }
-
-                // Graft - Critical priority for tree repair
-                self.inner
-                    .enqueue_message(OutgoingMessage::unicast(
-                        expired_graft.peer.clone(),
-                        PlumtreeMessage::Graft {
-                            message_id: expired_graft.message_id,
-                            round: expired_graft.round,
-                        },
-                    ))
-                    .await;
 
                 self.inner
                     .delegate
@@ -1813,8 +1835,7 @@ where
         let tuner = &self.inner.cleanup_tuner;
 
         // Start with initial interval from tuner
-        let initial_params = tuner.get_parameters(0.0, ttl);
-        let mut interval = Delay::new(initial_params.interval);
+        let mut interval = tuner.get_parameters(0.0, ttl).interval;
         let mut rate_window_reset = std::time::Instant::now();
 
         loop {
@@ -1824,7 +1845,10 @@ where
             }
 
             // Wait for dynamically-tuned interval
-            (&mut interval).await;
+            self.sleep_until_shutdown(interval).await;
+            if self.is_shutdown() {
+                continue;
+            }
 
             // Get current utilization for tuning
             let utilization = self.seen_map_stats().map(|s| s.utilization).unwrap_or(0.0);
@@ -1841,8 +1865,8 @@ where
                 "cleanup tuner parameters"
             );
 
-            // Reset for next interval using tuned duration
-            interval.reset(params.interval);
+            // Use the tuned duration for the next interval
+            interval = params.interval;
 
             // Clean up expired entries from seen map, one shard at a time
             let cleanup_start = std::time::Instant::now();
@@ -1907,8 +1931,6 @@ where
     where
         I: Clone + Eq + std::hash::Hash + std::fmt::Debug,
     {
-        use rand::Rng;
-
         let interval = self.inner.config.maintenance_interval;
         let jitter = self.inner.config.maintenance_jitter;
 
@@ -1931,15 +1953,11 @@ where
             }
 
             // Add random jitter to prevent thundering herd
-            let jitter_duration = if !jitter.is_zero() {
-                let jitter_ms = rand::rng().random_range(0..jitter.as_millis() as u64);
-                std::time::Duration::from_millis(jitter_ms)
-            } else {
-                std::time::Duration::ZERO
-            };
+            let jitter_duration = jitter.mul_f64(rand::random::<f64>());
 
             // Wait for interval + jitter
-            Delay::new(interval + jitter_duration).await;
+            self.sleep_until_shutdown(interval.saturating_add(jitter_duration))
+                .await;
 
             // Check for shutdown after waking
             if self.inner.shutdown.load(Ordering::Acquire) {
@@ -1949,50 +1967,47 @@ where
             // Check if repair is needed
             let target_eager = self.inner.config.eager_fanout;
             if self.inner.peers.needs_repair(target_eager) {
-                let stats_before = self.inner.peers.stats();
-
                 // Use network-aware rebalancing with PeerScoring
                 // This prefers peers with lower RTT and higher reliability for eager set
                 let peer_scoring = &self.inner.peer_scoring;
                 let scorer = |peer: &I| peer_scoring.normalized_score(peer, 0.5);
 
                 // Try non-blocking rebalance first to avoid contention
-                if self
+                match self
                     .inner
                     .peers
-                    .try_rebalance_with_scorer(target_eager, scorer)
+                    .try_promote_with_scorer(target_eager, scorer)
                 {
-                    let stats_after = self.inner.peers.stats();
-                    let promoted = stats_after
-                        .eager_count
-                        .saturating_sub(stats_before.eager_count);
-
-                    if promoted > 0 {
+                    Some(promoted) if !promoted.is_empty() => {
+                        let stats = self.inner.peers.stats();
                         info!(
-                            promoted = promoted,
-                            eager_before = stats_before.eager_count,
-                            eager_after = stats_after.eager_count,
-                            lazy_count = stats_after.lazy_count,
+                            promoted = promoted.len(),
+                            eager_after = stats.eager_count,
+                            lazy_count = stats.lazy_count,
                             target = target_eager,
                             "topology repair: promoted lazy peers to eager (network-aware)"
                         );
 
-                        #[cfg(feature = "metrics")]
-                        for _ in 0..promoted {
+                        for peer in &promoted {
+                            self.announce_promotion(peer);
+
+                            #[cfg(feature = "metrics")]
                             crate::metrics::record_peer_promotion();
-                            crate::metrics::inc_eager_peers();
-                            crate::metrics::dec_lazy_peers();
                         }
                     }
-                } else {
+                    Some(_) => {}
                     // Lock was contended, will retry next cycle
-                    trace!("maintenance: lock contended, will retry");
+                    None => trace!("maintenance: lock contended, will retry"),
                 }
             }
 
-            // Update metrics (cache, queue, and pending grafts only - peer counts are tracked incrementally)
+            // Promotions free lazy slots and Prunes can overfill them
+            self.inner.peers.refresh_lazy_from_reserve();
+
+            // Update metrics
             #[cfg(feature = "metrics")]
             {
+                self.inner.peers.publish_gauges();
                 let cache_stats = self.inner.cache.stats();
                 crate::metrics::set_cache_size(cache_stats.entries);
                 crate::metrics::set_ihave_queue_size(self.inner.scheduler.queue().len());
@@ -2066,6 +2081,46 @@ where
         self.inner.shutdown.load(Ordering::Acquire)
     }
 
+    /// Report a local eager promotion to the delegate and to the peer itself.
+    fn announce_promotion(&self, peer: &I) {
+        self.inner.delegate.on_eager_promotion(peer);
+        if !self.inner.enqueue_message(eager_edge_notice(peer.clone())) {
+            debug!(peer = ?peer, "could not notify peer of eager promotion");
+        }
+    }
+
+    /// Report role changes to the delegate and to the peers themselves.
+    ///
+    /// A tree edge is only useful if both ends agree on it: silently promoting a
+    /// peer locally leaves a one-way edge where we forward Gossip that the peer
+    /// does not reciprocate, and silently demoting one leaves the peer still
+    /// forwarding to us as an eager child. Graft/Prune are exactly the messages
+    /// that carry this.
+    fn announce_role_changes(&self, changes: &RebalanceResult<I>) {
+        for peer in &changes.promoted {
+            self.announce_promotion(peer);
+            #[cfg(feature = "metrics")]
+            crate::metrics::record_peer_promotion();
+        }
+
+        for peer in &changes.demoted {
+            self.inner.delegate.on_lazy_demotion(peer);
+            if !self.inner.enqueue_message(OutgoingMessage::unicast(
+                peer.clone(),
+                PlumtreeMessage::Prune,
+            )) {
+                debug!(peer = ?peer, "could not notify peer of lazy demotion");
+            } else {
+                self.inner.delegate.on_prune_sent(peer);
+            }
+            #[cfg(feature = "metrics")]
+            crate::metrics::record_peer_demotion();
+        }
+
+        #[cfg(feature = "metrics")]
+        self.inner.peers.publish_gauges();
+    }
+
     /// Rebalance peers to match target fanout using network-aware scoring.
     ///
     /// Uses hybrid scoring that combines:
@@ -2082,49 +2137,7 @@ where
                 peer_scoring.normalized_score(peer, 0.5)
             });
 
-        // Tell the peers about the change. A tree edge is only useful if both
-        // ends agree on it: silently promoting a peer locally leaves a one-way
-        // edge where we forward Gossip that the peer does not reciprocate, and
-        // silently demoting one leaves the peer still forwarding to us as an
-        // eager child. Graft/Prune are exactly the messages that carry this.
-        for peer in &result.promoted {
-            self.inner.delegate.on_eager_promotion(peer);
-            // Graft is the wire message that makes a peer treat the edge as
-            // eager. There is no message to recover here, so the ID is the
-            // all-zero sentinel: the receiver promotes us, finds nothing in its
-            // cache for that ID, and logs a miss without sending a payload.
-            if !self.inner.try_enqueue_message(OutgoingMessage::unicast(
-                peer.clone(),
-                PlumtreeMessage::Graft {
-                    message_id: GRAFT_TOPOLOGY_ONLY,
-                    round: 0,
-                },
-            )) {
-                debug!(peer = ?peer, "could not notify peer of eager promotion");
-            }
-        }
-
-        for peer in &result.demoted {
-            self.inner.delegate.on_lazy_demotion(peer);
-            if !self.inner.try_enqueue_message(OutgoingMessage::unicast(
-                peer.clone(),
-                PlumtreeMessage::Prune,
-            )) {
-                debug!(peer = ?peer, "could not notify peer of lazy demotion");
-            } else {
-                self.inner.delegate.on_prune_sent(peer);
-            }
-        }
-
-        #[cfg(feature = "metrics")]
-        {
-            for _ in &result.promoted {
-                crate::metrics::record_peer_promotion();
-            }
-            for _ in &result.demoted {
-                crate::metrics::record_peer_demotion();
-            }
-        }
+        self.announce_role_changes(&result);
     }
 
     /// Get access to the peer state for testing/debugging.
@@ -2146,7 +2159,7 @@ impl<I, D> Clone for Plumtree<I, D> {
 /// Provides channels for sending and receiving messages.
 pub struct PlumtreeHandle<I> {
     /// Priority queue for outgoing messages.
-    outgoing_queue: Arc<AsyncMutex<PriorityQueue<OutgoingMessage<I>>>>,
+    outgoing_queue: Arc<Mutex<PriorityQueue<OutgoingMessage<I>>>>,
     /// Notification receiver - signaled when messages are available.
     outgoing_notify_rx: Receiver<()>,
     /// Channel for receiving incoming messages (for internal processing).
@@ -2167,7 +2180,7 @@ impl<I> PlumtreeHandle<I> {
         loop {
             // Try to get a message from the queue
             {
-                let mut queue = self.outgoing_queue.lock().await;
+                let mut queue = self.outgoing_queue.lock();
                 #[allow(unused_variables)]
                 if let Some((msg, priority)) = queue.pop() {
                     #[cfg(feature = "metrics")]
@@ -2187,17 +2200,12 @@ impl<I> PlumtreeHandle<I> {
     /// Returns `Some(message)` if a message is available, `None` otherwise.
     /// This is useful for non-blocking polling in tests and simulations.
     pub fn try_next_outgoing(&self) -> Option<OutgoingMessage<I>> {
-        // Use try_lock to avoid blocking
-        if let Some(mut queue) = self.outgoing_queue.try_lock() {
-            #[allow(unused_variables)]
-            queue.pop().map(|(msg, priority)| {
-                #[cfg(feature = "metrics")]
-                crate::metrics::record_priority_dequeue(priority);
-                msg
-            })
-        } else {
-            None
-        }
+        #[allow(unused_variables)]
+        self.outgoing_queue.lock().pop().map(|(msg, priority)| {
+            #[cfg(feature = "metrics")]
+            crate::metrics::record_priority_dequeue(priority);
+            msg
+        })
     }
 
     /// Get a batch of outgoing messages using weighted fair scheduling.
@@ -2205,7 +2213,7 @@ impl<I> PlumtreeHandle<I> {
     /// Returns up to `max_count` messages, respecting priority weights.
     /// Higher priority messages get more slots per batch.
     pub async fn next_outgoing_batch(&self, max_count: usize) -> Vec<OutgoingMessage<I>> {
-        let mut queue = self.outgoing_queue.lock().await;
+        let mut queue = self.outgoing_queue.lock();
         #[allow(unused_variables)]
         queue
             .pop_batch(max_count)
@@ -2228,7 +2236,7 @@ impl<I> PlumtreeHandle<I> {
 
     /// Get the current queue statistics.
     pub async fn queue_stats(&self) -> crate::priority::PriorityQueueStatsSnapshot {
-        let queue = self.outgoing_queue.lock().await;
+        let queue = self.outgoing_queue.lock();
         queue.stats().snapshot()
     }
 
@@ -2329,6 +2337,224 @@ mod tests {
 
         // Message should be delivered
         assert_eq!(delegate.delivered_count(), 1);
+    }
+
+    /// Keeps the value of every gauge and ignores all other metrics.
+    #[cfg(feature = "metrics")]
+    #[derive(Default)]
+    struct GaugeRecorder(Mutex<HashMap<String, Arc<AtomicU64>>>);
+
+    #[cfg(feature = "metrics")]
+    impl GaugeRecorder {
+        fn value(&self, name: &str) -> f64 {
+            let gauges = self.0.lock();
+            gauges
+                .get(name)
+                .map_or(0.0, |bits| f64::from_bits(bits.load(Ordering::Relaxed)))
+        }
+    }
+
+    #[cfg(feature = "metrics")]
+    impl metrics::Recorder for GaugeRecorder {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            metrics::Counter::noop()
+        }
+        fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            let mut gauges = self.0.lock();
+            metrics::Gauge::from_arc(gauges.entry(key.name().to_string()).or_default().clone())
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    /// Peers whose role here changes when somebody else joins or leaves must hear
+    /// about it, or the edge to them becomes one-way.
+    #[test]
+    fn test_joins_and_leaves_announce_role_changes() {
+        let config = PlumtreeConfig::default()
+            .with_eager_fanout(4)
+            .with_hash_ring(true);
+        let (plumtree, handle) = Plumtree::new(TestNodeId(0), config, NoopDelegate);
+        let eager = || -> std::collections::BTreeSet<TestNodeId> {
+            plumtree.peers().eager_peers().into_iter().collect()
+        };
+        let mut changed = 0;
+
+        let joins = (1..=40).map(|id| (true, TestNodeId(id)));
+        let leaves = (1..=35).map(|id| (false, TestNodeId(id)));
+        for (join, peer) in joins.chain(leaves) {
+            let before = eager();
+            if join {
+                plumtree.add_peer(peer.clone());
+            } else {
+                plumtree.remove_peer(&peer);
+            }
+            let after = eager();
+
+            // The one that joins or leaves itself is not told anything.
+            let mut expected: Vec<_> = after
+                .difference(&before)
+                .map(|p| (p.clone(), "graft"))
+                .chain(before.difference(&after).map(|p| (p.clone(), "prune")))
+                .filter(|(p, _)| *p != peer)
+                .collect();
+            let mut sent: Vec<_> = std::iter::from_fn(|| handle.try_next_outgoing())
+                .map(|out| match out.message {
+                    PlumtreeMessage::Graft { message_id, .. } => {
+                        assert_eq!(message_id, GRAFT_TOPOLOGY_ONLY);
+                        (out.target.unwrap(), "graft")
+                    }
+                    PlumtreeMessage::Prune => (out.target.unwrap(), "prune"),
+                    other => panic!("unexpected message {other:?}"),
+                })
+                .collect();
+            expected.sort();
+            sent.sort();
+            assert_eq!(sent, expected, "join={join} peer={peer:?}");
+            changed += sent.len();
+        }
+        assert!(changed > 0, "the test must cause some role changes");
+    }
+
+    /// Changes on several threads at once must not make the gauges drift.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn test_peer_gauges_survive_concurrent_changes() {
+        let recorder = GaugeRecorder::default();
+        let (plumtree, _handle) =
+            Plumtree::new(TestNodeId(0), PlumtreeConfig::default(), NoopDelegate);
+
+        std::thread::scope(|scope| {
+            for thread in 0..4u64 {
+                let (plumtree, recorder) = (&plumtree, &recorder);
+                scope.spawn(move || {
+                    metrics::with_local_recorder(recorder, || {
+                        for i in 0..2000 {
+                            let peer = TestNodeId(1 + thread * 10 + i % 10);
+                            plumtree.add_peer(peer.clone());
+                            // Every thread leaves some of its peers behind.
+                            if i % 10 != 0 {
+                                plumtree.remove_peer(&peer);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+
+        let stats = plumtree.peer_stats();
+        assert_eq!(stats.total(), 4);
+        assert_eq!(
+            (
+                recorder.value("plumtree_eager_peers"),
+                recorder.value("plumtree_lazy_peers"),
+                recorder.value("plumtree_peer_count"),
+                recorder.value("plumtree_peers_healthy"),
+            ),
+            (
+                stats.eager_count as f64,
+                stats.lazy_count as f64,
+                stats.total() as f64,
+                stats.total() as f64,
+            )
+        );
+    }
+
+    /// The peer gauges follow the actual counts, also when a Graft goes to a peer
+    /// in reserve and when `rebalance_peers` moves peers around.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn test_peer_gauges_match_the_peer_state() {
+        let recorder = GaugeRecorder::default();
+
+        metrics::with_local_recorder(&recorder, || {
+            let config = PlumtreeConfig::default()
+                .with_eager_fanout(3)
+                .with_max_lazy_peers(2)
+                .with_max_peers(7)
+                .with_graft_timeout(std::time::Duration::from_millis(10));
+            let (plumtree, _handle) = Plumtree::new(TestNodeId(1), config, NoopDelegate);
+            for peer in 2..=8 {
+                plumtree.add_peer_lazy(TestNodeId(peer));
+            }
+            let check = |step: &str| {
+                let stats = plumtree.peer_stats();
+                assert_eq!(
+                    (
+                        recorder.value("plumtree_eager_peers"),
+                        recorder.value("plumtree_lazy_peers"),
+                        recorder.value("plumtree_peer_count"),
+                    ),
+                    (
+                        stats.eager_count as f64,
+                        stats.lazy_count as f64,
+                        stats.total() as f64,
+                    ),
+                    "after {step}"
+                );
+            };
+
+            // A peer in reserve announces a message that never arrives.
+            let reserve = (2..=8)
+                .map(TestNodeId)
+                .find(|peer| !plumtree.peers().is_lazy(peer))
+                .unwrap();
+            futures::executor::block_on(async {
+                let ihave = PlumtreeMessage::IHave {
+                    message_ids: smallvec::smallvec![MessageId::new()],
+                    round: 0,
+                };
+                plumtree.handle_message(reserve, ihave).await.unwrap();
+                let stop = async {
+                    while plumtree.peer_stats().eager_count == 0 {
+                        Delay::new(std::time::Duration::from_millis(1)).await;
+                    }
+                    plumtree.shutdown();
+                };
+                futures::future::join(plumtree.run_graft_timer(), stop).await;
+            });
+            check("a Graft to a peer in reserve");
+
+            plumtree.rebalance_peers();
+            assert_eq!(plumtree.peer_stats().eager_count, 3);
+            check("a rebalance");
+
+            // The lazy set is empty, so a peer in reserve gives way.
+            assert_eq!(plumtree.peer_stats().lazy_count, 0);
+            plumtree.add_peer_lazy(TestNodeId(9));
+            assert!(plumtree.peers().is_lazy(&TestNodeId(9)));
+            check("replacing a peer in reserve");
+        });
     }
 
     #[tokio::test]

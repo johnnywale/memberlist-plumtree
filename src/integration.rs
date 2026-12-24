@@ -16,6 +16,7 @@
 //! The envelope is transparent to users - encoding/decoding happens automatically.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use futures::StreamExt;
 use nodecraft::Id;
 use std::{fmt::Debug, hash::Hash, sync::Arc};
 
@@ -27,6 +28,7 @@ use crate::{
     plumtree::{Plumtree, PlumtreeDelegate, PlumtreeHandle},
     storage::{current_time_ms, MemoryStore, MessageStore, StoredMessage},
     sync::{PlumtreeSyncStrategy, SyncHandler, SyncStrategy},
+    transport::send_per_peer,
 };
 
 /// Storage type alias for convenience.
@@ -789,7 +791,7 @@ where
         self.sync_handler
             .record_message(msg_id, &payload_for_storage);
 
-        let msg = StoredMessage::new(msg_id, 0, payload_for_storage);
+        let msg = stored_message(msg_id, payload_for_storage);
         if let Err(e) = self.store.insert(&msg).await {
             tracing::warn!("failed to store broadcast message: {}", e);
         }
@@ -916,7 +918,8 @@ where
 
     /// Run the Plumtree background tasks (manual unicast handling).
     ///
-    /// This runs the IHave scheduler, Graft timer, and outgoing processor.
+    /// This runs the IHave scheduler, Graft timer, seen-map cleanup, topology
+    /// maintenance, and outgoing processor.
     /// Unicast messages are sent to `unicast_receiver()` channel.
     ///
     /// **WARNING**: You MUST process messages from `unicast_receiver()` and send them
@@ -925,11 +928,15 @@ where
     /// For safer usage, prefer [`run_with_transport`](Self::run_with_transport) which
     /// handles unicast delivery automatically.
     pub async fn run(&self) {
-        futures::future::join4(
-            self.plumtree.run_ihave_scheduler(),
-            self.plumtree.run_graft_timer(),
-            self.plumtree.run_seen_cleanup(),
-            self.run_outgoing_processor(),
+        futures::future::join(
+            futures::future::join5(
+                self.plumtree.run_ihave_scheduler(),
+                self.plumtree.run_graft_timer(),
+                self.plumtree.run_seen_cleanup(),
+                self.plumtree.run_maintenance_loop(),
+                self.run_outgoing_processor(),
+            ),
+            self.restore_sync_state(),
         )
         .await;
     }
@@ -969,7 +976,7 @@ where
         // Clone transport for sync task
         let sync_transport = transport.clone();
 
-        futures::future::join(
+        futures::future::join3(
             futures::future::join3(
                 futures::future::join5(
                     self.plumtree.run_ihave_scheduler(),
@@ -983,8 +990,45 @@ where
                 self.plumtree.run_maintenance_loop(),
             ),
             self.run_anti_entropy_sync(sync_transport),
+            self.restore_sync_state(),
         )
         .await;
+    }
+
+    /// Add the messages a persistent store kept from an earlier run to the sync
+    /// state, which only lives in memory.
+    ///
+    /// Without them the root hash claims that this node has nothing: an empty
+    /// peer would take that for being in sync, and every other one would compare
+    /// IDs with us in vain until those messages leave the sync window.
+    async fn restore_sync_state(&self) {
+        if !self.sync_strategy.is_enabled() || !self.sync_handler.is_functional() {
+            return;
+        }
+
+        let ids = match self.store.get_range(0, u64::MAX, usize::MAX, 0).await {
+            Ok((ids, _)) => ids,
+            Err(e) => {
+                tracing::warn!("failed to restore sync state from storage: {}", e);
+                return;
+            }
+        };
+        for id in ids {
+            if self.plumtree.is_shutdown() {
+                return;
+            }
+            if self.sync_handler.contains(&id) {
+                continue;
+            }
+            if let Ok(Some(msg)) = self.store.get(&id).await {
+                self.sync_handler.record_message(id, &msg.payload);
+                // The store may have dropped the message in the meantime, and
+                // its notice may have come before the message was recorded.
+                if !self.store.contains(&id).await.unwrap_or(true) {
+                    self.sync_handler.remove_message(&id);
+                }
+            }
+        }
     }
 
     /// Run storage pruning background task.
@@ -1033,24 +1077,17 @@ where
 
             // Prune expired messages from storage
             match self.store.prune(cutoff).await {
-                Ok(removed) if removed > 0 => {
-                    tracing::debug!(removed, "pruned expired messages from storage");
-
-                    // Also update sync state - rebuild from storage
-                    // This is O(n) but happens infrequently (every prune interval)
-                    if let Ok((ids, _)) = self.store.get_range(0, u64::MAX, usize::MAX, 0).await {
-                        let mut messages_to_rebuild = Vec::new();
-                        for id in ids {
-                            if let Ok(Some(msg)) = self.store.get(&id).await {
-                                messages_to_rebuild.push((id, msg.payload));
-                            }
-                        }
-                        self.sync_handler.rebuild_from_messages(
-                            messages_to_rebuild.iter().map(|(id, p)| (*id, p.as_ref())),
-                        );
+                Ok(removed) => {
+                    if removed > 0 {
+                        tracing::debug!(removed, "pruned expired messages from storage");
                     }
+
+                    // Messages are stored under the timestamp in their ID, so
+                    // the same cutoff brings the sync state in line. Needed even
+                    // if nothing was removed: a store with a capacity limit may
+                    // have dropped its oldest messages by itself long before.
+                    self.sync_handler.prune_before(cutoff);
                 }
-                Ok(_) => {} // No messages pruned
                 Err(e) => {
                     tracing::warn!("failed to prune storage: {}", e);
                 }
@@ -1060,24 +1097,20 @@ where
 
     /// Internal task that sends unicast messages via the provided transport.
     ///
+    /// Peers are served independently, so one that is unreachable or slow
+    /// delays only its own messages.
+    ///
     /// Serialization is deferred to this point to minimize allocations.
-    /// Compression is applied based on the config settings.
-    async fn run_unicast_sender<T>(&self, transport: T)
+    pub(crate) async fn run_unicast_sender<T>(&self, transport: T)
     where
         T: crate::Transport<I>,
     {
-        while let Ok(envelope) = self.unicast_rx.recv().await {
-            // Payload compression is handled by Plumtree core, just encode the envelope
-            let encoded = envelope.encode();
-
-            if let Err(e) = transport.send_to(&envelope.target, encoded).await {
-                tracing::warn!(
-                    "failed to send unicast message to {:?}: {}",
-                    envelope.target,
-                    e
-                );
-            }
-        }
+        let messages = self
+            .unicast_rx
+            .clone()
+            .map(|envelope| (envelope.target.clone(), envelope));
+        // Payload compression is handled by Plumtree core, just encode the envelope
+        send_per_peer(&transport, messages, |envelope| envelope.encode()).await;
     }
 
     /// Run the outgoing message processor.
@@ -1176,6 +1209,10 @@ where
                 // Pull is answered with several wire-sized Pushes, and a paged
                 // Response is followed by the next Request), so send them all
                 // in order.
+                let max_bytes = self.plumtree.config().max_message_size;
+                let responses = responses
+                    .into_iter()
+                    .flat_map(|msg| split_push_by_size(msg, max_bytes));
                 for response_msg in responses {
                     let envelope = UnicastEnvelope {
                         sender: local_id.clone(),
@@ -1413,6 +1450,50 @@ where
     }
 }
 
+/// Build the stored form of a message, filed under its creation time.
+///
+/// The sync root hash selects messages by the timestamp in their ID, so the
+/// store has to index by the same one. Filing under the local receive time
+/// instead makes the hash and the ID listing cover different messages, and
+/// pagination (which resumes from an ID timestamp) stops advancing as soon as
+/// messages arrive late.
+fn stored_message(id: MessageId, payload: Bytes) -> StoredMessage {
+    StoredMessage::with_timestamp(id, 0, payload, id.timestamp())
+}
+
+/// Split oversized `Push` messages so each frame fits the message size limit.
+///
+/// Strategies split a pull reply by message count, but receivers also cap the
+/// size of a frame and drop anything larger. `max_bytes` bounds the encoded
+/// messages in one `Push`; a message that exceeds it alone is sent alone.
+fn split_push_by_size(message: SyncMessage, max_bytes: usize) -> Vec<SyncMessage> {
+    // ID + round + payload length, per message.
+    const PER_MESSAGE: usize = MessageId::ENCODED_SIZE + 4 + 4;
+
+    let SyncMessage::Push { messages } = message else {
+        return vec![message];
+    };
+
+    let mut pushes = Vec::new();
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0usize;
+    for entry in messages {
+        let entry_bytes = PER_MESSAGE + entry.2.len();
+        if !batch.is_empty() && batch_bytes + entry_bytes > max_bytes {
+            pushes.push(SyncMessage::Push {
+                messages: std::mem::take(&mut batch),
+            });
+            batch_bytes = 0;
+        }
+        batch_bytes += entry_bytes;
+        batch.push(entry);
+    }
+    if !batch.is_empty() {
+        pushes.push(SyncMessage::Push { messages: batch });
+    }
+    pushes
+}
+
 /// Event handler that synchronizes memberlist events to Plumtree.
 ///
 /// Wraps a user's PlumtreeDelegate to forward events and handles
@@ -1469,7 +1550,7 @@ where
         payload_with_header.put_slice(&payload);
         let payload_for_storage = payload_with_header.freeze();
 
-        let msg = StoredMessage::new(message_id, 0, payload_for_storage.clone());
+        let msg = stored_message(message_id, payload_for_storage.clone());
         let store = self.store.clone();
 
         // Fire-and-forget storage write - spawn a background task.
@@ -1697,6 +1778,13 @@ pub fn encode_plumtree_envelope_into<I: IdCodec>(
 pub fn envelope_encoded_len<I: IdCodec>(sender: &I, msg: &PlumtreeMessage) -> usize {
     1 + sender.encoded_id_len() + msg.encoded_len()
 }
+
+/// Room a transport has to allow on top of the largest payload, in bytes.
+///
+/// Covers the magic byte, the sender ID, and the message headers around a
+/// payload of [`PlumtreeConfig::max_message_size`] bytes. A receive limit set to
+/// the payload limit itself drops the largest messages the sender accepts.
+pub const ENVELOPE_OVERHEAD: usize = 1024;
 
 /// Default cap on the decompressed size of a received envelope, in bytes.
 ///

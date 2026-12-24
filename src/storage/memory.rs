@@ -230,6 +230,12 @@ impl MessageStore for MemoryStore {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<MessageId>, bool), Box<dyn Error + Send + Sync>> {
+        // `BTreeMap::range` panics on an inverted range, and a sync request
+        // carries whatever bounds the peer chose to send.
+        if start > end {
+            return Ok((Vec::new(), false));
+        }
+
         let inner = self.inner.read();
         let mut result = Vec::new();
         let mut count = 0;

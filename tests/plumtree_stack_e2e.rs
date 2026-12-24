@@ -54,8 +54,7 @@ async fn test_basic_broadcast_delivery() {
     assert!(delivered, "Not all non-sender nodes received the message");
 
     // Assertions for non-sender nodes (they should receive exactly 1 message)
-    for i in 1..NUM_NODES {
-        let node = &cluster.nodes[i];
+    for (i, node) in cluster.nodes[..NUM_NODES].iter().enumerate().skip(1) {
         assert_eq!(
             node.delegate.delivery_count(),
             1,
@@ -188,12 +187,12 @@ async fn test_lazy_peer_graft_repair() {
     );
 
     // Non-sender nodes should have received exactly once
-    for i in 1..NUM_NODES {
+    for node in &cluster.nodes[1..NUM_NODES] {
         assert_eq!(
-            cluster.nodes[i].delegate.delivery_count(),
+            node.delegate.delivery_count(),
             1,
             "Node {} wrong count",
-            cluster.nodes[i].node_id
+            node.node_id
         );
     }
 
@@ -255,12 +254,12 @@ async fn test_node_failure_self_healing() {
     );
 
     // Verify all alive non-sender nodes got both messages
-    for i in 1..cluster.nodes.len() {
+    for node in &cluster.nodes[1..] {
         assert_eq!(
-            cluster.nodes[i].delegate.delivery_count(),
+            node.delegate.delivery_count(),
             2,
             "Node {} missing messages",
-            cluster.nodes[i].node_id
+            node.node_id
         );
     }
 
@@ -911,12 +910,12 @@ async fn test_graft_retry_behavior() {
     }
 
     // Non-sender nodes should have received all 5 messages
-    for i in 1..NUM_NODES {
+    for node in &cluster.nodes[1..NUM_NODES] {
         assert_eq!(
-            cluster.nodes[i].delegate.delivery_count(),
+            node.delegate.delivery_count(),
             5,
             "Node {} missing messages",
-            cluster.nodes[i].node_id
+            node.node_id
         );
     }
 
@@ -1071,11 +1070,11 @@ async fn test_message_cache_ttl_expiry() {
 
     // All nodes should still have the delivered message (delivery persists)
     // but the cache should have expired (can't serve GRAFT requests)
-    for i in 1..NUM_NODES {
+    for node in &cluster.nodes[1..NUM_NODES] {
         assert!(
-            cluster.nodes[i].delegate.has_message(&msg_id),
+            node.delegate.has_message(&msg_id),
             "Node {} lost the delivered message",
-            cluster.nodes[i].node_id
+            node.node_id
         );
     }
 
@@ -1110,12 +1109,12 @@ async fn test_max_message_size_enforcement() {
     assert!(result.is_err(), "Large message should have been rejected");
 
     // No messages should have been delivered
-    for i in 1..NUM_NODES {
+    for node in &cluster.nodes[1..NUM_NODES] {
         assert_eq!(
-            cluster.nodes[i].delegate.delivery_count(),
+            node.delegate.delivery_count(),
             0,
             "Node {} received a message that should have been rejected",
-            cluster.nodes[i].node_id
+            node.node_id
         );
     }
 
@@ -1153,9 +1152,9 @@ async fn test_concurrent_broadcasts() {
 
     // All nodes broadcast simultaneously
     let mut msg_ids = Vec::new();
-    for i in 0..NUM_NODES {
+    for (i, node) in cluster.nodes[..NUM_NODES].iter().enumerate() {
         for j in 0..MESSAGES_PER_NODE {
-            let msg = cluster.nodes[i]
+            let msg = node
                 .broadcast(format!("concurrent-{}-{}", i, j).into_bytes())
                 .await
                 .unwrap();
@@ -1280,12 +1279,12 @@ async fn test_duplicate_message_handling() {
         .await;
 
     // Each non-sender node should have received exactly once
-    for i in 1..NUM_NODES {
+    for node in &cluster.nodes[1..NUM_NODES] {
         assert_eq!(
-            cluster.nodes[i].delegate.delivery_count(),
+            node.delegate.delivery_count(),
             1,
             "Node {} has wrong delivery count",
-            cluster.nodes[i].node_id
+            node.node_id
         );
     }
 
@@ -1516,12 +1515,12 @@ async fn test_message_cache_max_size_eviction() {
     }
 
     // All messages should have been delivered (delivery persists)
-    for i in 1..NUM_NODES {
+    for node in &cluster.nodes[1..NUM_NODES] {
         assert_eq!(
-            cluster.nodes[i].delegate.delivery_count(),
+            node.delegate.delivery_count(),
             10,
             "Node {} should have received all 10 messages",
-            cluster.nodes[i].node_id
+            node.node_id
         );
     }
 
@@ -2366,13 +2365,10 @@ async fn test_fan_in_broadcasts() {
     // Each node broadcasts multiple messages
     let mut all_msgs: Vec<(usize, memberlist_plumtree::MessageId)> = Vec::new();
 
-    for node_idx in 0..NUM_NODES {
+    for (node_idx, node) in cluster.nodes[..NUM_NODES].iter().enumerate() {
         for msg_num in 0..MSGS_PER_NODE {
             let payload = format!("node{}-msg{}", node_idx, msg_num);
-            let msg_id = cluster.nodes[node_idx]
-                .broadcast(payload.into_bytes())
-                .await
-                .unwrap();
+            let msg_id = node.broadcast(payload.into_bytes()).await.unwrap();
             all_msgs.push((node_idx, msg_id));
         }
     }
@@ -2442,12 +2438,12 @@ async fn test_message_storage() {
     }
 
     // Verify all messages were delivered and stored in delegate
-    for i in 1..NUM_NODES {
+    for node in &cluster.nodes[1..NUM_NODES] {
         for msg_id in &msg_ids {
             assert!(
-                cluster.nodes[i].delegate.has_message(msg_id),
+                node.delegate.has_message(msg_id),
                 "Node {} missing stored message",
-                cluster.nodes[i].node_id
+                node.node_id
             );
         }
     }

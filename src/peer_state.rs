@@ -42,7 +42,7 @@ use rand::seq::SliceRandom;
 use std::{
     collections::HashSet,
     hash::{Hash, Hasher},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 /// Fixed seed for stable hashing across Rust versions and architectures.
@@ -224,6 +224,11 @@ impl<I> Default for PeerTopology<I> {
 #[derive(Debug)]
 pub struct PeerState<I> {
     inner: RwLock<PeerStateInner<I>>,
+    /// Sends Graft and Prune for role changes, see [`Self::notify_role_changes`].
+    role_change_notifier: OnceLock<RoleChangeNotifier<I>>,
+    /// The counts last added to the peer gauges, see [`Self::publish_gauges`].
+    #[cfg(feature = "metrics")]
+    published: parking_lot::Mutex<PeerStats>,
     /// Local node ID for hash ring position computation.
     /// If None, hash ring topology features are disabled.
     local_id: Option<I>,
@@ -238,6 +243,15 @@ pub struct PeerState<I> {
     max_eager_peers: Option<usize>,
     /// Hard cap on lazy peers. If set, new peers are rejected when at this limit.
     max_lazy_peers: Option<usize>,
+}
+
+/// Tells the peers in a [`RebalanceResult`] about their new role.
+struct RoleChangeNotifier<I>(Box<dyn Fn(&RebalanceResult<I>) + Send + Sync>);
+
+impl<I> std::fmt::Debug for RoleChangeNotifier<I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RoleChangeNotifier")
+    }
 }
 
 #[derive(Debug)]
@@ -330,6 +344,9 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
                 ring_neighbors: HashSet::new(),
                 cached_ring: None,
             }),
+            role_change_notifier: OnceLock::new(),
+            #[cfg(feature = "metrics")]
+            published: Default::default(),
             local_id: None,
             use_hash_ring: false,
             protect_ring_neighbors: true,
@@ -357,6 +374,9 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
                 ring_neighbors: HashSet::new(),
                 cached_ring: None,
             }),
+            role_change_notifier: OnceLock::new(),
+            #[cfg(feature = "metrics")]
+            published: Default::default(),
             local_id: Some(local_id),
             use_hash_ring: true, // Full hash ring features when local_id is explicitly set
             protect_ring_neighbors: true,
@@ -406,6 +426,100 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
     /// Get the current max_lazy_peers setting.
     pub fn max_lazy_peers(&self) -> Option<usize> {
         self.max_lazy_peers
+    }
+
+    /// The eager target to work towards: the fanout, within the hard cap.
+    pub(crate) fn capped_eager_target(&self, eager_fanout: usize) -> usize {
+        self.max_eager_peers
+            .map_or(eager_fanout, |max| eager_fanout.min(max))
+    }
+
+    /// Bring the lazy set to `max_lazy_peers`, exchanging peers with the reserve.
+    ///
+    /// The reserve is every peer in `known_peers` that is neither eager nor
+    /// lazy. Peers over the cap move there instead of being forgotten: the hash
+    /// ring needs the full membership, and somebody has to take the slots of
+    /// peers that leave. Ring neighbors always stay in a set.
+    ///
+    /// Does nothing without a cap.
+    fn fit_lazy_to_cap(&self, inner: &mut PeerStateInner<I>) {
+        let Some(max) = self.max_lazy_peers else {
+            return;
+        };
+
+        // A departure can turn a reserve peer into a ring neighbor.
+        let adopted: Vec<I> = inner
+            .ring_neighbors
+            .iter()
+            .filter(|p| !inner.eager.contains(*p) && !inner.lazy.contains(*p))
+            .cloned()
+            .collect();
+        for peer in adopted {
+            inner.lazy.insert(peer.clone());
+            inner.lazy_vec.push(peer);
+        }
+
+        while inner.lazy.len() > max {
+            let parked = inner
+                .lazy_vec
+                .iter()
+                .find(|p| !inner.ring_neighbors.contains(*p))
+                .cloned();
+            let Some(parked) = parked else { break };
+            inner.lazy.remove(&parked);
+            vec_remove_first(&mut inner.lazy_vec, &parked);
+        }
+
+        let free = max.saturating_sub(inner.lazy.len());
+        if free > 0 && inner.known_peers.len() > inner.eager.len() + inner.lazy.len() {
+            let refill: Vec<I> = inner
+                .known_peers
+                .iter()
+                .filter(|p| !inner.eager.contains(*p) && !inner.lazy.contains(*p))
+                .take(free)
+                .cloned()
+                .collect();
+            for peer in refill {
+                inner.lazy.insert(peer.clone());
+                inner.lazy_vec.push(peer);
+            }
+        }
+    }
+
+    /// Re-apply `max_lazy_peers` after promotions and demotions.
+    ///
+    /// Those change the size of the lazy set without looking at the reserve, so
+    /// the maintenance loop calls this once per round.
+    pub(crate) fn refresh_lazy_from_reserve(&self) {
+        if self.max_lazy_peers.is_some() {
+            self.fit_lazy_to_cap(&mut self.inner.write());
+        }
+    }
+
+    /// Set how [`Self::notify_role_changes`] reaches the peers.
+    ///
+    /// Plumtree installs this, because it owns the outgoing queue. Has no effect
+    /// if one is set already.
+    pub(crate) fn set_role_change_notifier(
+        &self,
+        notify: impl Fn(&RebalanceResult<I>) + Send + Sync + 'static,
+    ) {
+        let _ = self
+            .role_change_notifier
+            .set(RoleChangeNotifier(Box::new(notify)));
+    }
+
+    /// Tell peers that their role here has changed.
+    ///
+    /// A tree edge only works if both ends agree on it. This is for code that
+    /// shares the peer state with Plumtree but cannot send messages itself.
+    /// Must not be called with the peer sets locked.
+    pub(crate) fn notify_role_changes(&self, changes: &RebalanceResult<I>) {
+        if let Some(notifier) = self.role_change_notifier.get() {
+            if changes.has_changes() {
+                (notifier.0)(changes);
+            }
+        }
     }
 
     /// Get the local node ID if set.
@@ -527,6 +641,9 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
                 ring_neighbors: HashSet::new(),
                 cached_ring: None,
             }),
+            role_change_notifier: OnceLock::new(),
+            #[cfg(feature = "metrics")]
+            published: Default::default(),
             local_id: None,
             use_hash_ring: false,
             protect_ring_neighbors: true,
@@ -680,6 +797,9 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
                 ring_neighbors,
                 cached_ring: Some(sorted_ring),
             }),
+            role_change_notifier: OnceLock::new(),
+            #[cfg(feature = "metrics")]
+            published: Default::default(),
             local_id: Some(local_id),
             use_hash_ring: true, // Full hash ring features
             protect_ring_neighbors: true,
@@ -836,7 +956,9 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
     /// Add a new peer with automatic classification and optional eviction.
     ///
     /// When `allow_eviction` is true and the peer limit is reached, this method
-    /// will evict a lazy peer to make room for the new peer. The eviction strategy
+    /// will evict a lazy peer to make room for the new peer. If only the
+    /// `max_lazy_peers` cap is reached, the replaced peer stays known and can
+    /// return to the lazy set when a slot frees up. The eviction strategy
     /// is deterministic: it hashes the sorted list of all known peers plus the new
     /// peer to select which lazy peer to evict.
     ///
@@ -859,6 +981,42 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
         eager_fanout: usize,
         allow_eviction: bool,
     ) -> AddPeerResult {
+        self.add_peer_tracked(peer, max_peers, eager_fanout, allow_eviction)
+            .0
+    }
+
+    /// Like [`Self::add_peer_auto_with_eviction`], but also reports which *other*
+    /// peers changed roles to make room in the ring.
+    ///
+    /// The caller must notify those, otherwise their edges become one-way.
+    pub(crate) fn add_peer_tracked(
+        &self,
+        peer: I,
+        max_peers: Option<usize>,
+        eager_fanout: usize,
+        allow_eviction: bool,
+    ) -> (AddPeerResult, RebalanceResult<I>) {
+        let mut changes = RebalanceResult::default();
+        let result = self.add_peer_inner(
+            peer.clone(),
+            max_peers,
+            eager_fanout,
+            allow_eviction,
+            &mut changes,
+        );
+        // The new peer has no earlier role here, and places us by itself.
+        changes.promoted.retain(|p| *p != peer);
+        (result, changes)
+    }
+
+    fn add_peer_inner(
+        &self,
+        peer: I,
+        max_peers: Option<usize>,
+        eager_fanout: usize,
+        allow_eviction: bool,
+        changes: &mut RebalanceResult<I>,
+    ) -> AddPeerResult {
         // Never add self as a peer
         if let Some(ref local_id) = self.local_id {
             if &peer == local_id {
@@ -866,6 +1024,7 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
             }
         }
 
+        let eager_fanout = self.capped_eager_target(eager_fanout);
         let mut inner = self.inner.write();
 
         // Check if already exists
@@ -873,67 +1032,86 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
             return AddPeerResult::AlreadyExists;
         }
 
-        let total = inner.eager.len() + inner.lazy.len();
+        // `max_peers` bounds everybody we know, peers in reserve included.
+        let at_max_peers = max_peers.is_some_and(|max| inner.known_peers.len() >= max);
 
-        // Check max_peers limit
-        if let Some(max) = max_peers {
-            if total >= max {
-                // Find evictable lazy peers (not ring neighbors).
-                //
-                // Sorted, because the eviction index below is taken modulo this
-                // vector's length: collecting straight from `HashSet::iter()`
-                // yields a per-process order (RandomState seed), so the same
-                // hash would select a different peer on every node and defeat
-                // the deterministic eviction this is meant to provide.
-                let mut evictable: Vec<I> = inner
-                    .lazy
+        // With the hash ring every peer enters through the lazy set; without it
+        // a peer goes straight to a free eager slot if there is one.
+        let enters_lazy =
+            (self.local_id.is_some() && self.use_hash_ring) || inner.eager.len() >= eager_fanout;
+        let at_max_lazy = enters_lazy
+            && self
+                .max_lazy_peers
+                .is_some_and(|max| inner.lazy.len() >= max);
+
+        // Check the max_peers and max_lazy_peers limits
+        if at_max_peers || at_max_lazy {
+            // Find evictable lazy peers (not ring neighbors).
+            //
+            // Sorted, because the eviction index below is taken modulo this
+            // vector's length: collecting straight from `HashSet::iter()`
+            // yields a per-process order (RandomState seed), so the same
+            // hash would select a different peer on every node and defeat
+            // the deterministic eviction this is meant to provide.
+            let mut evictable: Vec<I> = inner
+                .lazy
+                .iter()
+                .filter(|p| !inner.ring_neighbors.contains(*p))
+                .cloned()
+                .collect();
+            // With a lazy slot free, a peer in reserve can make room as well.
+            if evictable.is_empty() && !at_max_lazy {
+                evictable = inner
+                    .known_peers
                     .iter()
-                    .filter(|p| !inner.ring_neighbors.contains(*p))
+                    .filter(|p| !inner.eager.contains(*p) && !inner.lazy.contains(*p))
                     .cloned()
                     .collect();
-                evictable.sort();
-
-                if allow_eviction && !evictable.is_empty() {
-                    // Deterministic eviction: hash sorted known_peers + new_peer
-                    let mut sorted_known: Vec<&I> = inner.known_peers.iter().collect();
-                    sorted_known.sort();
-
-                    let mut hasher =
-                        siphasher::sip::SipHasher13::new_with_keys(HASH_KEY_0, HASH_KEY_1);
-                    for known in &sorted_known {
-                        (*known).hash(&mut hasher);
-                    }
-                    peer.hash(&mut hasher);
-
-                    let hash = hasher.finish() as usize;
-                    let evict_idx = hash % evictable.len();
-                    let evicted = evictable[evict_idx].clone();
-
-                    // Remove evicted peer from lazy
-                    inner.lazy.remove(&evicted);
-                    vec_remove_first(&mut inner.lazy_vec, &evicted);
-                    inner.known_peers.remove(&evicted);
-                    Self::invalidate_ring_cache(&mut inner);
-
-                    // Add new peer to known_peers
-                    inner.known_peers.insert(peer.clone());
-
-                    // Update ring neighbors after membership change
-                    self.update_ring_neighbors(&mut inner);
-
-                    // Add the new peer to lazy (temporary placement)
-                    inner.lazy.insert(peer.clone());
-                    inner.lazy_vec.push(peer.clone());
-
-                    // Rebalance to ensure ring neighbors are in eager (only if hash ring enabled)
-                    if self.local_id.is_some() && self.use_hash_ring {
-                        self.rebalance_eager_with_ring_neighbors(&mut inner, eager_fanout);
-                    }
-
-                    return AddPeerResult::AddedAfterEviction;
-                }
-                return AddPeerResult::LimitReached;
             }
+            evictable.sort();
+
+            if allow_eviction && !evictable.is_empty() {
+                // Deterministic eviction: hash sorted known_peers + new_peer
+                let mut sorted_known: Vec<&I> = inner.known_peers.iter().collect();
+                sorted_known.sort();
+
+                let mut hasher = siphasher::sip::SipHasher13::new_with_keys(HASH_KEY_0, HASH_KEY_1);
+                for known in &sorted_known {
+                    (*known).hash(&mut hasher);
+                }
+                peer.hash(&mut hasher);
+
+                let hash = hasher.finish() as usize;
+                let evict_idx = hash % evictable.len();
+                let evicted = evictable[evict_idx].clone();
+
+                // Remove evicted peer from lazy
+                inner.lazy.remove(&evicted);
+                vec_remove_first(&mut inner.lazy_vec, &evicted);
+                // Over the lazy cap alone, the replaced peer stays in reserve.
+                if at_max_peers {
+                    inner.known_peers.remove(&evicted);
+                }
+                Self::invalidate_ring_cache(&mut inner);
+
+                // Add new peer to known_peers
+                inner.known_peers.insert(peer.clone());
+
+                // Update ring neighbors after membership change
+                self.update_ring_neighbors(&mut inner);
+
+                // Add the new peer to lazy (temporary placement)
+                inner.lazy.insert(peer.clone());
+                inner.lazy_vec.push(peer.clone());
+
+                // Rebalance to ensure ring neighbors are in eager (only if hash ring enabled)
+                if self.local_id.is_some() && self.use_hash_ring {
+                    *changes = self.rebalance_eager_with_ring_neighbors(&mut inner, eager_fanout);
+                }
+
+                return AddPeerResult::AddedAfterEviction;
+            }
+            return AddPeerResult::LimitReached;
         }
 
         // Add to known_peers and invalidate cache
@@ -951,7 +1129,7 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
 
             // Rebalance: swap non-ring-neighbor eager with ring-neighbor lazy
             // This ensures ring neighbors are always in eager (up to fanout)
-            self.rebalance_eager_with_ring_neighbors(&mut inner, eager_fanout);
+            *changes = self.rebalance_eager_with_ring_neighbors(&mut inner, eager_fanout);
 
             // Check where the peer ended up after rebalancing
             if inner.eager.contains(&peer) {
@@ -987,11 +1165,23 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
     ///
     /// A [`RemovePeerResult`] indicating the outcome of the operation.
     pub fn remove_peer_auto(&self, peer: &I, eager_fanout: usize) -> RemovePeerResult {
+        self.remove_peer_tracked(peer, eager_fanout).0
+    }
+
+    /// Like [`Self::remove_peer_auto`], but also reports which other peers
+    /// changed roles. The caller must notify them.
+    pub(crate) fn remove_peer_tracked(
+        &self,
+        peer: &I,
+        eager_fanout: usize,
+    ) -> (RemovePeerResult, RebalanceResult<I>) {
+        let mut changes = RebalanceResult::default();
+        let eager_fanout = self.capped_eager_target(eager_fanout);
         let mut inner = self.inner.write();
 
         // Remove from known_peers
         if !inner.known_peers.remove(peer) {
-            return RemovePeerResult::NotFound;
+            return (RemovePeerResult::NotFound, changes);
         }
 
         // Invalidate ring cache
@@ -1008,7 +1198,7 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
             vec_remove_first(&mut inner.lazy_vec, peer);
             RemovePeerResult::RemovedLazy
         } else {
-            // Was in known_peers but not eager or lazy (shouldn't happen)
+            // Was in reserve: known, but neither eager nor lazy
             RemovePeerResult::NotFound
         };
 
@@ -1016,11 +1206,13 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
         self.update_ring_neighbors(&mut inner);
 
         // Rebalance to ensure ring neighbors are in eager (only if hash ring enabled)
+        self.fit_lazy_to_cap(&mut inner);
         if self.local_id.is_some() && self.use_hash_ring {
-            self.rebalance_eager_with_ring_neighbors(&mut inner, eager_fanout);
+            changes = self.rebalance_eager_with_ring_neighbors(&mut inner, eager_fanout);
         }
+        self.fit_lazy_to_cap(&mut inner);
 
-        result
+        (result, changes)
     }
 
     /// Rebalance eager set to prefer ring neighbors over non-ring-neighbors.
@@ -1030,11 +1222,14 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
     /// - Promote ring-neighbor lazy peers to eager
     ///
     /// This is called after ring neighbors are recomputed (e.g., when peers join/leave).
+    /// Returns the peers that changed roles.
     fn rebalance_eager_with_ring_neighbors(
         &self,
         inner: &mut PeerStateInner<I>,
         eager_fanout: usize,
-    ) {
+    ) -> RebalanceResult<I> {
+        let mut changes = RebalanceResult::default();
+
         // Find eager peers that are NOT ring neighbors (can be demoted)
         let demotable_eager: Vec<I> = inner
             .eager
@@ -1069,6 +1264,9 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
             vec_remove_first(&mut inner.lazy_vec, promote);
             inner.eager.insert(promote.clone());
             inner.eager_vec.push(promote.clone());
+
+            changes.demoted.push(demote.clone());
+            changes.promoted.push(promote.clone());
         }
 
         // If eager is under fanout, promote remaining ring neighbors from lazy
@@ -1081,7 +1279,10 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
             vec_remove_first(&mut inner.lazy_vec, neighbor);
             inner.eager.insert(neighbor.clone());
             inner.eager_vec.push(neighbor.clone());
+            changes.promoted.push(neighbor.clone());
         }
+
+        changes
     }
 
     /// Remove a peer from all sets.
@@ -1106,6 +1307,7 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
             vec_remove_first(&mut inner.eager_vec, peer);
             // Update ring neighbors after removal
             self.update_ring_neighbors(&mut inner);
+            self.fit_lazy_to_cap(&mut inner);
             return RemovePeerResult::RemovedEager;
         }
 
@@ -1114,10 +1316,11 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
             vec_remove_first(&mut inner.lazy_vec, peer);
             // Update ring neighbors after removal
             self.update_ring_neighbors(&mut inner);
+            self.fit_lazy_to_cap(&mut inner);
             return RemovePeerResult::RemovedLazy;
         }
 
-        // Was in known_peers but not eager or lazy (shouldn't happen, but handle it)
+        // Was in reserve: known, but neither eager nor lazy
         self.update_ring_neighbors(&mut inner);
         RemovePeerResult::NotFound
     }
@@ -1359,6 +1562,20 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
         inner.cached_ring = None;
     }
 
+    /// Bring the peer gauges in line with the current counts.
+    ///
+    /// Call this after every change to the peer sets. The gauges are shared by
+    /// all nodes in the process, so each node only adds how far its own counts
+    /// moved since it last did so. Doing that under one lock keeps the gauges
+    /// exact when several changes happen at once.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn publish_gauges(&self) {
+        let mut published = self.published.lock();
+        let current = self.stats();
+        crate::metrics::record_peer_count_change(*published, current);
+        *published = current;
+    }
+
     /// Get statistics about peer state.
     pub fn stats(&self) -> PeerStats {
         let inner = self.inner.read();
@@ -1373,6 +1590,7 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
     /// Returns true if the eager peer count is below the target and there
     /// are lazy peers available for promotion.
     pub fn needs_repair(&self, target_eager: usize) -> bool {
+        let target_eager = self.capped_eager_target(target_eager);
         let inner = self.inner.read();
         inner.eager.len() < target_eager && !inner.lazy.is_empty()
     }
@@ -1398,26 +1616,35 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
     where
         F: Fn(&I) -> f64,
     {
-        if let Some(mut inner) = self.inner.try_write() {
-            let current_eager = inner.eager.len();
+        self.try_promote_with_scorer(target_eager, scorer).is_some()
+    }
 
-            if current_eager < target_eager && !inner.lazy.is_empty() {
-                // Promote lazy peers to eager
-                let promote_count = (target_eager - current_eager).min(inner.lazy.len());
-                let to_promote =
-                    self.select_peers_for_promotion_scored(&mut inner, promote_count, &scorer);
+    /// Like [`Self::try_rebalance_with_scorer`], but reports who was promoted.
+    ///
+    /// Returns `None` if the lock was contended. The caller must notify the
+    /// returned peers, otherwise the new eager edges are one-way.
+    pub(crate) fn try_promote_with_scorer<F>(
+        &self,
+        target_eager: usize,
+        scorer: F,
+    ) -> Option<Vec<I>>
+    where
+        F: Fn(&I) -> f64,
+    {
+        let target_eager = self.capped_eager_target(target_eager);
+        let mut inner = self.inner.try_write()?;
+        let promote_count = target_eager
+            .saturating_sub(inner.eager.len())
+            .min(inner.lazy.len());
+        let promoted = self.select_peers_for_promotion_scored(&mut inner, promote_count, &scorer);
 
-                for peer in to_promote {
-                    inner.lazy.remove(&peer);
-                    inner.eager.insert(peer.clone());
-                    vec_remove_first(&mut inner.lazy_vec, &peer);
-                    inner.eager_vec.push(peer);
-                }
-            }
-            true
-        } else {
-            false
+        for peer in &promoted {
+            inner.lazy.remove(peer);
+            inner.eager.insert(peer.clone());
+            vec_remove_first(&mut inner.lazy_vec, peer);
+            inner.eager_vec.push(peer.clone());
         }
+        Some(promoted)
     }
 
     /// Select lazy peers to promote using hybrid scoring.
@@ -1562,6 +1789,7 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
     where
         F: Fn(&I) -> f64,
     {
+        let target_eager = self.capped_eager_target(target_eager);
         let mut inner = self.inner.write();
         let mut result = RebalanceResult::default();
 
@@ -1753,7 +1981,11 @@ impl<I: Clone + Eq + Hash + Ord> PeerState<I> {
     pub fn promote_nearest_lazy(&self) -> Option<I> {
         let mut inner = self.inner.write();
 
-        if inner.lazy.is_empty() {
+        if inner.lazy.is_empty()
+            || self
+                .max_eager_peers
+                .is_some_and(|max| inner.eager.len() >= max)
+        {
             return None;
         }
 
@@ -1857,7 +2089,7 @@ impl<I: Clone + Eq + Hash + Ord> Default for PeerState<I> {
 }
 
 /// Statistics about peer state.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PeerStats {
     /// Number of eager peers.
     pub eager_count: usize,
@@ -2059,6 +2291,9 @@ impl<I: Clone + Eq + Hash + Ord> PeerStateBuilder<I> {
                     ring_neighbors: HashSet::new(),
                     cached_ring: None,
                 }),
+                role_change_notifier: OnceLock::new(),
+                #[cfg(feature = "metrics")]
+                published: Default::default(),
                 local_id: Some(local_id),
                 use_hash_ring: false, // No ring neighbor protection
                 protect_ring_neighbors: self.protect_ring_neighbors,

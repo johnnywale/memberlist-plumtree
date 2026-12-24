@@ -867,7 +867,14 @@ where
 /// Configuration for incoming message handling.
 #[derive(Debug, Clone)]
 pub struct IncomingConfig {
-    /// Maximum message size to accept (default: 64KB).
+    /// Maximum size of a received frame (default: 64KB plus
+    /// [`ENVELOPE_OVERHEAD`]).
+    ///
+    /// This counts the whole envelope, so it has to exceed the senders'
+    /// [`PlumtreeConfig::max_message_size`], which counts only the payload.
+    ///
+    /// [`ENVELOPE_OVERHEAD`]: crate::ENVELOPE_OVERHEAD
+    /// [`PlumtreeConfig::max_message_size`]: crate::PlumtreeConfig::max_message_size
     pub max_message_size: usize,
     /// Channel buffer size for incoming messages (default: 1024).
     pub channel_buffer: usize,
@@ -892,7 +899,7 @@ pub struct IncomingConfig {
 impl Default for IncomingConfig {
     fn default() -> Self {
         Self {
-            max_message_size: 64 * 1024, // 64KB
+            max_message_size: 64 * 1024 + crate::ENVELOPE_OVERHEAD,
             channel_buffer: 1024,
             max_concurrent_connections: 1000,
             max_streams_per_connection: 100,
@@ -902,6 +909,12 @@ impl Default for IncomingConfig {
 }
 
 impl IncomingConfig {
+    /// Set the maximum size of a received frame, envelope included.
+    pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
+        self.max_message_size = max_message_size;
+        self
+    }
+
     /// Set the sender authentication policy.
     pub fn with_sender_auth(mut self, sender_auth: SenderAuth) -> Self {
         self.sender_auth = sender_auth;
@@ -1158,7 +1171,14 @@ where
             config.max_concurrent_connections,
         ));
 
-        while running.load(std::sync::atomic::Ordering::Acquire) {
+        loop {
+            // `stop()` clears the flag and then wakes the existing waiters, so
+            // the waiter has to exist before the flag is checked.
+            let stopped = shutdown.notified();
+            if !running.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+
             // Use select to check for shutdown while waiting for connections
             tokio::select! {
                 incoming = endpoint.accept() => {
@@ -1205,7 +1225,7 @@ where
                         }
                     }
                 }
-                _ = shutdown.notified() => {
+                _ = stopped => {
                     // Signalled by `IncomingHandle::stop()`; exit at once
                     // rather than after the next poll tick.
                     tracing::debug!("QUIC acceptor received shutdown signal");
@@ -1289,9 +1309,35 @@ where
             let shutdown = shutdown.clone();
             let running = running.clone();
             tokio::spawn(async move {
-                shutdown.notified().await;
-                if !running.load(std::sync::atomic::Ordering::Acquire) {
-                    conn.close(0u32.into(), b"shutting down");
+                // `stop()` may have run before this task did. Its wake-up would
+                // be missed then, but not the flag it cleared first.
+                let stopped = shutdown.notified();
+                if running.load(std::sync::atomic::Ordering::Acquire) {
+                    stopped.await;
+                }
+                conn.close(0u32.into(), b"shutting down");
+            })
+        };
+
+        // Read datagrams next to the streams: `send_datagram` delivers there.
+        let datagrams = {
+            let conn = conn.clone();
+            let tx = tx.clone();
+            let max_size = config.max_message_size;
+            let stats = stats.clone();
+            let sender_auth = config.sender_auth.clone();
+            let verified_peer_id = verified_peer_id.clone();
+            tokio::spawn(async move {
+                while let Ok(data) = conn.read_datagram().await {
+                    Self::deliver_frame::<NodeId>(
+                        &data,
+                        &tx,
+                        max_size,
+                        &stats,
+                        &sender_auth,
+                        verified_peer_id.as_deref(),
+                    )
+                    .await;
                 }
             })
         };
@@ -1303,14 +1349,29 @@ where
 
             match conn.accept_uni().await {
                 Ok(stream) => {
-                    // Try to acquire stream permit
-                    let permit = match stream_semaphore.clone().try_acquire_owned() {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            tracing::warn!("max streams per connection reached");
-                            continue;
+                    // Wait for a stream permit. A stream that has been read
+                    // frees its slot at the peer while its message may still
+                    // wait for the receiver, so more streams than permits is
+                    // normal. Dropping them would lose messages the sender
+                    // counts as sent; not accepting any more makes it wait.
+                    //
+                    // `stop()` closes the connection and ends the wait. A close by
+                    // the peer does not: quinn still hands out the streams that
+                    // were received before it, so go on until the receiver has
+                    // taken them or is dropped.
+                    let acquire = stream_semaphore.clone().acquire_owned();
+                    tokio::pin!(acquire);
+                    let permit = tokio::select! {
+                        biased;
+                        permit = &mut acquire => permit,
+                        _ = conn.closed() => {
+                            if !running.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            acquire.await
                         }
                     };
+                    let Ok(permit) = permit else { break };
 
                     let tx = tx.clone();
                     let max_size = config.max_message_size;
@@ -1346,8 +1407,10 @@ where
             }
         }
 
-        // The loop is done, so the shutdown watcher has nothing left to close.
+        // The loop is done, so the shutdown watcher has nothing left to close,
+        // and the datagram reader must not keep the connection open.
         closer.abort();
+        datagrams.abort();
     }
 
     /// Internal: Handle a single stream (one message).
@@ -1363,66 +1426,87 @@ where
     {
         match stream.read_to_end(max_size).await {
             Ok(data) => {
-                stats
-                    .bytes_received
-                    .fetch_add(data.len() as u64, Ordering::Relaxed);
-
-                // Decode the Plumtree envelope
-                // Cap decompression at the configured max message size: the
-                // stream itself was already length-limited to `max_size`, but a
-                // compressed envelope could otherwise inflate far past it.
-                match crate::integration::decode_plumtree_envelope_capped::<NodeId>(&data, max_size)
-                {
-                    Some((sender, msg)) => {
-                        // Authenticate the claimed sender against the identity
-                        // the peer proved during the TLS handshake. Only the
-                        // verified identity may act as this sender.
-                        if let SenderAuth::Required(render) = sender_auth {
-                            let claimed = {
-                                let mut buf = bytes::BytesMut::new();
-                                sender.encode_id(&mut buf);
-                                render(&buf)
-                            };
-                            match verified_peer_id {
-                                Some(verified) if verified == claimed => {}
-                                Some(verified) => {
-                                    stats.auth_failures.fetch_add(1, Ordering::Relaxed);
-                                    tracing::warn!(
-                                        %verified,
-                                        %claimed,
-                                        "dropping message: envelope sender does not match the \
-                                         connection's verified peer identity"
-                                    );
-                                    return;
-                                }
-                                None => {
-                                    stats.auth_failures.fetch_add(1, Ordering::Relaxed);
-                                    tracing::warn!(
-                                        %claimed,
-                                        "dropping message: no verified peer identity for connection"
-                                    );
-                                    return;
-                                }
-                            }
-                        }
-
-                        stats.messages_received.fetch_add(1, Ordering::Relaxed);
-
-                        if tx.send((sender, msg)).await.is_err() {
-                            tracing::debug!("incoming channel closed");
-                        }
-                    }
-                    None => {
-                        stats.decode_errors.fetch_add(1, Ordering::Relaxed);
-                        tracing::debug!("failed to decode plumtree envelope");
-                    }
-                }
+                Self::deliver_frame::<NodeId>(
+                    &data,
+                    &tx,
+                    max_size,
+                    stats,
+                    sender_auth,
+                    verified_peer_id,
+                )
+                .await;
             }
             Err(quinn::ReadToEndError::TooLong) => {
                 tracing::warn!("message too large, dropping");
             }
             Err(e) => {
                 tracing::debug!("failed to read stream: {}", e);
+            }
+        }
+    }
+
+    /// Internal: Decode, authenticate and forward one received frame.
+    async fn deliver_frame<NodeId>(
+        data: &[u8],
+        tx: &async_channel::Sender<(NodeId, crate::PlumtreeMessage)>,
+        max_size: usize,
+        stats: &Arc<IncomingStatsInner>,
+        sender_auth: &SenderAuth,
+        verified_peer_id: Option<&str>,
+    ) where
+        NodeId: crate::IdCodec + Clone + Send + Sync + 'static,
+    {
+        stats
+            .bytes_received
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+
+        // Decode the Plumtree envelope
+        // Cap decompression at the configured max message size: the
+        // stream itself was already length-limited to `max_size`, but a
+        // compressed envelope could otherwise inflate far past it.
+        match crate::integration::decode_plumtree_envelope_capped::<NodeId>(data, max_size) {
+            Some((sender, msg)) => {
+                // Authenticate the claimed sender against the identity
+                // the peer proved during the TLS handshake. Only the
+                // verified identity may act as this sender.
+                if let SenderAuth::Required(render) = sender_auth {
+                    let claimed = {
+                        let mut buf = bytes::BytesMut::new();
+                        sender.encode_id(&mut buf);
+                        render(&buf)
+                    };
+                    match verified_peer_id {
+                        Some(verified) if verified == claimed => {}
+                        Some(verified) => {
+                            stats.auth_failures.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                %verified,
+                                %claimed,
+                                "dropping message: envelope sender does not match the \
+                                 connection's verified peer identity"
+                            );
+                            return;
+                        }
+                        None => {
+                            stats.auth_failures.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                %claimed,
+                                "dropping message: no verified peer identity for connection"
+                            );
+                            return;
+                        }
+                    }
+                }
+
+                stats.messages_received.fetch_add(1, Ordering::Relaxed);
+
+                if tx.send((sender, msg)).await.is_err() {
+                    tracing::debug!("incoming channel closed");
+                }
+            }
+            None => {
+                stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!("failed to decode plumtree envelope");
             }
         }
     }

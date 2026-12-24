@@ -185,8 +185,13 @@ impl MessageCache {
 
     /// Internal method to evict expired entries while holding the lock.
     fn evict_expired_locked(&self, inner: &mut CacheInner, now: Instant) {
-        // Find cutoff point in insertion order
-        let cutoff = now - self.ttl;
+        // Find cutoff point in insertion order. There is none if the TTL reaches
+        // back past what `Instant` can represent: on Windows that is the time
+        // since boot, elsewhere it takes a very long TTL. Nothing has expired
+        // then, whereas `now - ttl` would panic.
+        let Some(cutoff) = now.checked_sub(self.ttl) else {
+            return;
+        };
         let mut remove_count = 0;
 
         for (_, inserted_at) in &inner.insertion_order {
@@ -245,6 +250,14 @@ impl Default for MessageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ttl_longer_than_the_clock_reaches_back() {
+        let cache = MessageCache::new(Duration::MAX, 100);
+        let id = MessageId::new();
+        cache.insert(id, Bytes::from_static(b"kept"));
+        assert!(cache.contains(&id));
+    }
 
     #[test]
     fn test_insert_and_get() {

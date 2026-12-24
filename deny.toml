@@ -26,6 +26,29 @@ ignore = [
     # by agnostic-dns 0.3; can't bump without an upstream agnostic-dns release.
     # Revisit when agnostic publishes a release built on hickory 0.26.
     "RUSTSEC-2026-0119",
+
+    # The hickory 0.24 advisories below have no fix within 0.24 (see above for
+    # why it is pinned). hickory is only in the tree through the `memberlist`
+    # dev-dependency, so users of this crate do not get it from us, and our tests
+    # and examples resolve with `SocketAddrResolver`, never `DnsResolver`.
+    # Re-check them if either of those, or hickory's features, change.
+    #
+    # Zone file parsing: needs hickory-proto's `text-parsing` feature, not enabled.
+    "RUSTSEC-2026-0487",
+    "RUSTSEC-2026-0489",
+    "RUSTSEC-2026-0490",
+    # Memory amplification when decoding a DNS message. This code is compiled,
+    # but nothing here sends a DNS query or decodes a response.
+    "RUSTSEC-2026-0491",
+    # DNSSEC validation: needs hickory's `dnssec` feature, not enabled.
+    "RUSTSEC-2026-0505",
+    "RUSTSEC-2026-0511",
+    "RUSTSEC-2026-0512",
+    "RUSTSEC-2026-0514",
+    "RUSTSEC-2026-0530",
+    "RUSTSEC-2026-0531",
+    "RUSTSEC-2026-0550",
+    "RUSTSEC-2026-0551",
 ]
 
 [licenses]

@@ -199,6 +199,7 @@ pub struct PlumtreeConfig {
     ///
     /// When set, the node will reject GRAFT requests that would push the
     /// eager peer count above this limit. The peer remains lazy instead.
+    /// `eager_fanout` is limited by it as well.
     ///
     /// This is useful for bandwidth-constrained environments where you want
     /// to strictly limit the number of full message streams.
@@ -211,8 +212,10 @@ pub struct PlumtreeConfig {
 
     /// Hard cap on the number of lazy peers.
     ///
-    /// When set, the node will reject new peers that would push the
-    /// lazy peer count above this limit (after eager slots are full).
+    /// When set and the lazy set is full, a new peer replaces an existing lazy
+    /// peer. The replaced peer stays known and returns to the lazy set when a
+    /// slot frees up. Protected ring neighbors are never replaced; if only those
+    /// are left, the new peer is rejected.
     ///
     /// This is useful for memory-constrained environments where you want
     /// to limit the IHAVE tracking overhead.
@@ -900,7 +903,8 @@ pub struct SyncConfig {
 
     /// Maximum message IDs per sync response.
     ///
-    /// Limits response size to prevent MTU overflow.
+    /// Limits response size to prevent MTU overflow. Values above the wire limit
+    /// ([`MAX_SYNC_BATCH`](crate::MAX_SYNC_BATCH)) have no further effect.
     ///
     /// Default: 100
     pub max_batch_size: usize,

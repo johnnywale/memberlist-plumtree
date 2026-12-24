@@ -56,7 +56,12 @@ pub struct StoredMessage {
     pub round: u32,
     /// Message payload (uses `Bytes` for efficient cloning).
     pub payload: Bytes,
-    /// Timestamp when the message was first seen (milliseconds since UNIX epoch).
+    /// Timestamp the store indexes, ranges and prunes by (milliseconds since
+    /// UNIX epoch).
+    ///
+    /// [`PlumtreeDiscovery`](crate::PlumtreeDiscovery) sets this to the
+    /// creation time in the message ID, so that every node files a message
+    /// under the same time.
     pub timestamp: u64,
 }
 
